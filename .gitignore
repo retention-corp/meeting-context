@@ -1,0 +1,17 @@
+.DS_Store
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+*.wav
+*.m4a
+*.mp3
+*.ogg
+*.flac
+*.gguf
+*.bin
+runtime/
+.env
+.audit/
+.claude/
+project.yaml

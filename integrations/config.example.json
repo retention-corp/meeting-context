@@ -1,0 +1,10 @@
+{
+  "bus_dir": "~/.local/share/meeting-context/live-meeting",
+  "recordings_dir": "~/Documents/MeetingContext",
+  "hub_url": null,
+  "hub_token": null,
+  "crispasr_backend": "cohere_v2",
+  "stt_cmd": null,
+  "language": "auto",
+  "freshness_sec": 60
+}
