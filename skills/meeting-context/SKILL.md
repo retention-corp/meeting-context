@@ -187,6 +187,31 @@ meeting-context read --last-minutes 5
 node integrations/claude-code-hook.mjs < /dev/null
 ```
 
+## Step 4. Session inspection, crash recovery, and pending resume
+
+Recordings rotate automatically into frame-aligned 60-minute WAV parts (`*.part001.wav`, `*.part002.wav`, ...) tracked by a single `<stem>.meta.json` manifest. Use these subcommands when diagnosing or recovering sessions:
+
+```bash
+# List all recordings as unified logical sessions (flags corrupted/overflowed WAVs)
+meeting-context sessions --json
+
+# Reconcile manifests left in 'recording' state after SIGKILL or power loss
+meeting-context repair --json
+
+# Preview or resume pending/failed/sleep-interrupted offline diarizations (always --dry-run first)
+meeting-context resume-pending --dry-run --json
+meeting-context resume-pending --json
+
+# Non-destructively recover an overflowed (4 GiB+) or truncated-header WAV into valid segmented WAVs
+meeting-context recover corrupted.wav --out-dir ./recovered_session --doa corrupted.doa.jsonl --language auto
+```
+
+Operational notes:
+
+- Always run `resume-pending --dry-run --json` before resuming in an existing recordings directory to confirm the queue contains only intended sessions.
+- Never point `recover --out-dir` at the same folder as the source WAV; keep originals strictly read-only.
+- Over non-interactive SSH or `launchd`, export `/opt/homebrew/bin` in `PATH` before running `diarize` or `resume-pending` so `ffmpeg`, `ffprobe`, and `whisper-cli` resolve cleanly.
+
 ## Out of scope
 
 Keep `meeting-context` focused on audio capture, live and canonical speaker diarization, and the ephemeral live context bus. Do not build any of these inside `meeting-context`:
