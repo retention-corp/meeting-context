@@ -1,26 +1,40 @@
 """Offline high-precision diarizer (Senko CoreML CAM++ + Motion-Aware XVF3800 DoA Fusion + Word Alignment).
 
-Fixes over v1:
-- Runs Whisper hallucination/repeat filter before word alignment (prevents trailing UNKNOWN repeat loops).
-- Eliminates edge-word UNKNOWN leakage via widened nearest-speaker fallback + adjacent-word inheritance.
-- Supports unlimited speaker counts (auto=0, or exact 1..N including 1 and 7+ large meetings) cleanly.
-- Zero hardcoded personal paths (resolves whisper-cli / model via meeting_context.config).
+Supports both single audio files and multi-segment session manifests (.meta.json) as one logical
+session with resumable per-segment checkpointing and cross-segment CAM++ speaker stitching.
 """
 from __future__ import annotations
 
+import bisect
 import json
+import os
 import subprocess
 import tempfile
 import time
 from collections import Counter
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 
 from .config import AppConfig, load_config
-from .doa import circular_distance_norm, circular_stats_deg, load_doa_frames, summarize_doa_window
+from .doa import (
+    align_doa_clock_to_audio,
+    circular_distance_norm,
+    circular_stats_deg,
+    load_doa_frames,
+    summarize_doa_window,
+)
 from .hallucination import drop_hallucination_segments
+from .storage import (
+    RecorderAlreadyRunningError,
+    RecorderLock,
+    atomic_write_json,
+    find_pending_diarizations,
+    reconcile_interrupted_recordings,
+    resolve_session_input,
+    session_stem_from_path,
+)
 
 
 def fuse_acoustic_and_doa(
@@ -121,6 +135,29 @@ def fuse_acoustic_and_doa(
     return final_labels, meta
 
 
+def slice_doa_frames(
+    doa_frames: list[dict],
+    doa_times: list[float],
+    start_sec: float,
+    end_sec: float,
+    pad_sec: float = 0.5,
+) -> list[dict]:
+    """Slice global DoA frames for [start_sec, end_sec] and shift t_sec relative to start_sec."""
+    if not doa_frames:
+        return []
+    lo = bisect.bisect_left(doa_times, start_sec - pad_sec)
+    hi = bisect.bisect_right(doa_times, end_sec + pad_sec)
+    shifted: list[dict] = []
+    for fr in doa_frames[lo:hi]:
+        local_t = float(fr["t_sec"]) - start_sec
+        if local_t < -pad_sec:
+            continue
+        item = dict(fr)
+        item["t_sec"] = round(max(0.0, local_t), 4)
+        shifted.append(item)
+    return shifted
+
+
 def normalize_to_wav16k(src_path: Path, dst_wav: Path, channel: int = 0) -> None:
     """Extract channel (default CH0=processed beam on XVF3800 or mono), highpass 80Hz + dynaudnorm."""
     cmd = [
@@ -146,10 +183,7 @@ def normalize_to_wav16k(src_path: Path, dst_wav: Path, channel: int = 0) -> None
 
 
 def reconstruct_whisper_words(whisper_json_path: Path, filter_hallucinations: bool = True) -> tuple[list[dict], int]:
-    """Decode whisper-cli -ojf JSON safely across split UTF-8 BPE tokens into word-level items.
-
-    Returns (words, dropped_hallucination_segments).
-    """
+    """Decode whisper-cli -ojf JSON safely across split UTF-8 BPE tokens into word-level items."""
     raw = whisper_json_path.read_bytes()
     data = json.loads(raw.decode("utf-8", "replace"))
     raw_segs = [s for s in data.get("transcription", []) if str(s.get("text", "")).strip()]
@@ -200,35 +234,41 @@ def align_words_to_diarization(
     nearest_max_gap_sec: float = 3.0,
 ) -> list[dict]:
     """Assign each word to overlapping diarization speaker, eliminating boundary UNKNOWN leaks."""
+    diar_sorted = sorted(diar_segments, key=lambda ds: (float(ds["start"]), float(ds["end"])))
+    diar_starts = [float(ds["start"]) for ds in diar_sorted]
+
     tagged: list[dict] = []
     for w in words:
         a, b = float(w["start"]), float(w["end"])
         mid = (a + b) / 2.0
-        c = Counter()
-        for ds in diar_segments:
+        c: Counter[str] = Counter()
+
+        # Find candidate diarization segments via binary search + small lookback window
+        pos = bisect.bisect_right(diar_starts, b + 0.08)
+        scan_lo = max(0, bisect.bisect_left(diar_starts, a - 60.0))
+        for idx in range(scan_lo, pos):
+            ds = diar_sorted[idx]
             if ds["end"] <= a - 0.08:
                 continue
-            if ds["start"] >= b + 0.08:
-                break
             ov = min(ds["end"], b) - max(ds["start"], a)
             if ov > 0:
                 c[ds["speaker"]] += ov
+
         if c:
             spk = c.most_common(1)[0][0]
-        else:
+        elif diar_sorted:
+            cand_lo = max(0, pos - 20)
+            cand_hi = min(len(diar_sorted), pos + 5)
             nearest = min(
-                diar_segments,
+                diar_sorted[cand_lo:cand_hi],
                 key=lambda ds: min(abs(ds["start"] - mid), abs(ds["end"] - mid)),
-                default=None,
             )
-            if nearest is not None:
-                gap = min(abs(nearest["start"] - mid), abs(nearest["end"] - mid))
-                spk = nearest["speaker"] if gap <= nearest_max_gap_sec else "UNKNOWN"
-            else:
-                spk = "UNKNOWN"
+            gap = min(abs(nearest["start"] - mid), abs(nearest["end"] - mid))
+            spk = nearest["speaker"] if gap <= nearest_max_gap_sec else "UNKNOWN"
+        else:
+            spk = "UNKNOWN"
         tagged.append({"start": a, "end": b, "text": w["text"], "spk": spk})
 
-    # Inherit speaker for short boundary UNKNOWN words sitting tightly next to an attributed word
     for idx, item in enumerate(tagged):
         if item["spk"] != "UNKNOWN":
             continue
@@ -247,7 +287,6 @@ def align_words_to_diarization(
         if best_spk is not None:
             item["spk"] = best_spk
 
-    # Smooth single-word (<0.35s) island flickers when sandwiched tightly (<0.25s gap) by one speaker
     for i in range(1, len(tagged) - 1):
         cur, prev, nxt = tagged[i], tagged[i - 1], tagged[i + 1]
         if (
@@ -324,12 +363,18 @@ def merge_labeled_subsegments(subsegments: list[tuple[float, float]], labels: np
 
 
 def format_mmss(sec: float) -> str:
+    sec = max(0.0, float(sec))
+    if sec >= 3600.0:
+        h = int(sec // 3600)
+        rem = sec - h * 3600.0
+        m, s = divmod(rem, 60.0)
+        return f"{h:02d}:{int(m):02d}:{s:04.1f}"
     m, s = divmod(sec, 60.0)
     return f"{int(m):02d}:{s:04.1f}"
 
 
 def load_external_transcript_words(transcript_path: Path, filter_hallucinations: bool = True) -> tuple[list[dict], int]:
-    """Load word-level timestamps from whisper.cpp `-ojf` JSON or generic external STT JSON (Soniox, Deepgram, WhisperX)."""
+    """Load word-level timestamps from whisper.cpp `-ojf` JSON or generic external STT JSON."""
     raw = transcript_path.read_bytes()
     data = json.loads(raw.decode("utf-8", "replace"))
     if isinstance(data, dict) and "transcription" in data:
@@ -357,39 +402,140 @@ def load_external_transcript_words(transcript_path: Path, filter_hallucinations:
     return words, 0
 
 
-def run_offline_diarization(
-    audio_path: Path,
+def stitch_segment_speakers(
+    part_results: list[dict[str, Any]],
     *,
-    doa_path: Path | None = None,
-    channel: int = 0,
-    speakers: int = 0,
-    doa_weight: float = 0.25,
-    profiles_path: Path | None = None,
-    transcribe: bool = False,
-    transcript_json: Path | None = None,
-    language: str = "auto",
-    out_prefix: Path | None = None,
-    cfg: AppConfig | None = None,
+    stitch_threshold: float = 0.62,
+    max_speakers: int = 0,
+) -> tuple[list[dict], dict[str, np.ndarray], list[dict], list[dict[str, str]], int]:
+    """Align local speaker IDs across sequential segments by CAM++ centroid cosine similarity.
+
+    Returns (global_diar_segments, global_centroids, global_words, per_part_maps, total_dropped_hallucinations).
+    """
+    global_bank: dict[str, dict[str, Any]] = {}
+    global_diar_segs: list[dict] = []
+    global_words: list[dict] = []
+    per_part_maps: list[dict[str, str]] = []
+    total_dropped = 0
+
+    for part in sorted(part_results, key=lambda p: int(p["index"])):
+        offset_sec = float(part.get("start_sec", 0.0))
+        local_centroids_raw = part.get("centroids") or {}
+        local_weights = part.get("speaker_durations") or {}
+        total_dropped += int(part.get("dropped_hallucinations", 0))
+
+        local_vecs: dict[str, np.ndarray] = {}
+        for lspk, vec_raw in sorted(local_centroids_raw.items()):
+            v = np.asarray(vec_raw, dtype=np.float32)
+            norm = float(np.linalg.norm(v))
+            if norm > 1e-8:
+                local_vecs[lspk] = v / norm
+
+        part_map: dict[str, str] = {}
+        used_globals: set[str] = set()
+
+        if global_bank and local_vecs:
+            pairs: list[tuple[float, str, str]] = []
+            for lspk, lvec in local_vecs.items():
+                for gspk, ginfo in global_bank.items():
+                    sim = float(lvec @ ginfo["centroid"])
+                    pairs.append((sim, lspk, gspk))
+            pairs.sort(reverse=True)
+            for sim, lspk, gspk in pairs:
+                if lspk in part_map or gspk in used_globals:
+                    continue
+                if sim >= stitch_threshold:
+                    part_map[lspk] = gspk
+                    used_globals.add(gspk)
+
+        for lspk, lvec in local_vecs.items():
+            if lspk in part_map:
+                continue
+            if max_speakers > 0 and len(global_bank) >= max_speakers:
+                avail = [g for g in global_bank if g not in used_globals] or list(global_bank.keys())
+                best_g = max(avail, key=lambda g: float(lvec @ global_bank[g]["centroid"]))
+                part_map[lspk] = best_g
+                used_globals.add(best_g)
+            else:
+                new_gid = f"SPEAKER_{len(global_bank) + 1:02d}"
+                part_map[lspk] = new_gid
+                used_globals.add(new_gid)
+                global_bank[new_gid] = {
+                    "centroid": lvec.copy(),
+                    "weight": 0.0,
+                }
+
+        for lspk, gspk in part_map.items():
+            lvec = local_vecs[lspk]
+            w = max(0.5, float(local_weights.get(lspk, 1.0)))
+            entry = global_bank[gspk]
+            if entry["weight"] == 0.0:
+                entry["centroid"] = lvec.copy()
+                entry["weight"] = w
+            else:
+                blended = entry["centroid"] * entry["weight"] + lvec * w
+                norm = float(np.linalg.norm(blended))
+                if norm > 1e-8:
+                    entry["centroid"] = blended / norm
+                entry["weight"] += w
+
+        per_part_maps.append(part_map)
+
+        for seg in part.get("segments") or []:
+            a = round(float(seg["start"]) + offset_sec, 3)
+            b = round(float(seg["end"]) + offset_sec, 3)
+            gspk = part_map.get(seg["speaker"], seg["speaker"])
+            if global_diar_segs and global_diar_segs[-1]["speaker"] == gspk and a <= global_diar_segs[-1]["end"] + 0.15:
+                global_diar_segs[-1]["end"] = round(max(global_diar_segs[-1]["end"], b), 3)
+            else:
+                global_diar_segs.append({"start": a, "end": b, "speaker": gspk})
+
+        for w in part.get("words") or []:
+            global_words.append(
+                {
+                    "start": round(float(w["start"]) + offset_sec, 3),
+                    "end": round(float(w["end"]) + offset_sec, 3),
+                    "text": w["text"],
+                }
+            )
+
+    global_centroids = {gid: info["centroid"] for gid, info in global_bank.items()}
+    return global_diar_segs, global_centroids, global_words, per_part_maps, total_dropped
+
+
+def _diarize_single_wav(
+    wav_path: Path,
+    *,
+    diarizer: Any,
+    doa_frames: list[dict] | None,
+    channel: int,
+    speakers: int,
+    doa_weight: float,
+    transcribe: bool,
+    language: str,
+    cfg: AppConfig,
 ) -> dict[str, Any]:
-    """Run canonical Track-2 offline diarization with optional Whisper or external transcript alignment."""
-    import senko
+    """Run Senko + optional DoA fusion + optional whisper-cli on one WAV segment."""
     from senko.cluster.cluster_cpu import CommonClustering
 
-    cfg = cfg or load_config()
-    audio_path = audio_path.expanduser().resolve()
-    out_prefix = out_prefix.expanduser() if out_prefix else audio_path.with_suffix("")
-    out_prefix.parent.mkdir(parents=True, exist_ok=True)
-
     t0 = time.time()
-    diarizer = senko.Diarizer(device="auto", warmup=False, quiet=True)
     dropped_hallucinations = 0
-
     with tempfile.TemporaryDirectory() as td:
         norm_wav = Path(td) / "norm16k.wav"
-        normalize_to_wav16k(audio_path, norm_wav, channel=channel)
+        normalize_to_wav16k(wav_path, norm_wav, channel=channel)
         res = diarizer.diarize(str(norm_wav), accurate=True, generate_colors=False)
         if res is None:
-            raise RuntimeError("No speech detected.")
+            return {
+                "method": "senko-coreml-silent",
+                "elapsed_seconds": round(time.time() - t0, 2),
+                "centroids": {},
+                "speaker_durations": {},
+                "segments": [],
+                "words": [],
+                "doa_fusion": None,
+                "dropped_hallucinations": 0,
+                "transcribed": bool(transcribe),
+            }
 
         subsegs = diarizer._generate_subsegments(res["vad"], True)
         ff, fl, fo, fd = diarizer._extract_fbank_features(str(norm_wav), subsegs)
@@ -420,30 +566,29 @@ def run_offline_diarization(
             method = "senko-coreml-auto"
 
         doa_meta = None
-        if doa_path and doa_path.expanduser().exists():
-            doa_frames = load_doa_frames(doa_path.expanduser())
+        if doa_frames:
             labels, doa_meta = fuse_acoustic_and_doa(
                 subsegs, embs, np.asarray(labels), doa_frames, doa_weight=doa_weight
             )
             method += f"+{doa_meta['doa_mode']}"
 
         diar_segs = merge_labeled_subsegments(subsegs, np.asarray(labels))
-        centroids: dict[str, np.ndarray] = {}
-        for k in sorted(set(int(x) for x in labels)):
-            v = embs[np.asarray(labels) == k].mean(axis=0)
-            centroids[f"SPEAKER_{k+1:02d}"] = v / max(float(np.linalg.norm(v)), 1e-8)
+        centroids_list: dict[str, list[float]] = {}
+        spk_durs: dict[str, float] = {}
+        labels_arr = np.asarray(labels)
+        for k in sorted(set(int(x) for x in labels_arr)):
+            mask = labels_arr == k
+            v = embs[mask].mean(axis=0)
+            vn = v / max(float(np.linalg.norm(v)), 1e-8)
+            spk_id = f"SPEAKER_{k+1:02d}"
+            centroids_list[spk_id] = [round(float(x), 6) for x in vn.tolist()]
+            spk_durs[spk_id] = round(
+                sum(float(subsegs[i][1] - subsegs[i][0]) for i in range(len(subsegs)) if mask[i]),
+                3,
+            )
 
-        name_map: dict[str, str] = {}
-        profile_scores: dict[str, dict[str, float]] = {}
-        if profiles_path and profiles_path.expanduser().exists():
-            profiles = json.loads(profiles_path.expanduser().read_text(encoding="utf-8"))
-            name_map, profile_scores = match_profiles(centroids, profiles)
-
-        turns = None
-        if transcript_json and transcript_json.expanduser().exists():
-            words, dropped_hallucinations = load_external_transcript_words(transcript_json.expanduser())
-            turns = align_words_to_diarization(words, diar_segs, name_map)
-        elif transcribe:
+        words: list[dict] = []
+        if transcribe:
             if not cfg.whisper_cli or not cfg.whisper_model:
                 raise RuntimeError("whisper-cli or whisper model not found; set WHISPER_CLI_BIN and WHISPER_MODEL.")
             w_out = Path(td) / "whisper_out"
@@ -468,31 +613,345 @@ def run_offline_diarization(
                 stderr=subprocess.DEVNULL,
             )
             words, dropped_hallucinations = reconstruct_whisper_words(Path(f"{w_out}.json"))
-            turns = align_words_to_diarization(words, diar_segs, name_map)
 
-    payload: dict[str, Any] = {
-        "audio": str(audio_path),
+    return {
         "method": method,
         "elapsed_seconds": round(time.time() - t0, 2),
-        "speakers": len(centroids),
-        "name_map": name_map,
-        "profile_scores": profile_scores,
+        "centroids": centroids_list,
+        "speaker_durations": spk_durs,
+        "segments": diar_segs,
+        "words": words,
         "doa_fusion": doa_meta,
         "dropped_hallucinations": dropped_hallucinations,
-        "segments": diar_segs,
-        "turns": turns,
+        "transcribed": bool(transcribe),
     }
-    json_out = Path(f"{out_prefix}.diarized.json")
-    json_out.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    txt_out = None
-    if turns:
-        txt_out = Path(f"{out_prefix}.diarized.txt")
-        lines = [f"# Speaker-Diarized Transcript ({audio_path.name}, {method})\n"]
-        for t in turns:
-            lines.append(f"[{format_mmss(t['start'])}–{format_mmss(t['end'])}] {t['speaker']}: {t['text']}")
-        txt_out.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-    payload["json_out"] = str(json_out)
-    payload["txt_out"] = str(txt_out) if txt_out else None
-    return payload
+def _update_manifest_status(
+    manifest_path: Path | None,
+    *,
+    status: str,
+    json_out: str | None = None,
+    txt_out: str | None = None,
+    error: str | None = None,
+    pid: int | None = None,
+) -> None:
+    if manifest_path is None or not manifest_path.exists():
+        return
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return
+        data["diarization_status"] = status
+        data["diarization_error"] = error
+        data["diarization_pid"] = pid
+        if json_out is not None:
+            data["diarized_json"] = json_out
+        if txt_out is not None:
+            data["diarized_txt"] = txt_out
+        atomic_write_json(manifest_path, data)
+    except Exception:
+        pass
+
+
+def run_offline_diarization(
+    audio_or_manifest_path: Path,
+    *,
+    doa_path: Path | None = None,
+    channel: int = 0,
+    speakers: int = 0,
+    doa_weight: float = 0.25,
+    profiles_path: Path | None = None,
+    transcribe: bool = False,
+    transcript_json: Path | None = None,
+    language: str = "auto",
+    out_prefix: Path | None = None,
+    resume: bool = True,
+    stitch_threshold: float = 0.62,
+    cfg: AppConfig | None = None,
+    segment_diarizer_fn: Callable[..., dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Run canonical Track-2 offline diarization on a single WAV or multi-segment session manifest."""
+    cfg = cfg or load_config()
+    input_path = Path(audio_or_manifest_path).expanduser().resolve()
+    session, manifest_path = resolve_session_input(input_path)
+    segments_meta = session.get("segments") or []
+    if not segments_meta:
+        raise RuntimeError(f"No audio segments found for {input_path}")
+
+    stem = session.get("session_id") or session_stem_from_path(input_path)
+    out_prefix = out_prefix.expanduser() if out_prefix else (input_path.parent / stem)
+    out_prefix.parent.mkdir(parents=True, exist_ok=True)
+
+    resolved_doa = doa_path.expanduser() if doa_path else None
+    if resolved_doa is None and session.get("doa_jsonl"):
+        cand = Path(str(session["doa_jsonl"])).expanduser()
+        if cand.exists():
+            resolved_doa = cand
+
+    all_doa_frames: list[dict] = []
+    all_doa_times: list[float] = []
+    doa_clock_align_meta: dict[str, Any] | None = None
+    if resolved_doa and resolved_doa.exists():
+        raw_doa_frames = load_doa_frames(resolved_doa)
+        total_audio_dur = max(
+            float(session.get("wav_duration_sec") or 0.0),
+            max((float(s.get("end_sec", 0.0)) for s in segments_meta), default=0.0),
+        )
+        all_doa_frames, doa_clock_align_meta = align_doa_clock_to_audio(
+            raw_doa_frames,
+            total_audio_dur,
+        )
+        all_doa_times = [float(f["t_sec"]) for f in all_doa_frames]
+
+    t0 = time.time()
+    diarize_lock = RecorderLock(Path(f"{out_prefix}.diarize.lock"), session_id=stem)
+    diarize_lock.acquire()
+    _update_manifest_status(manifest_path, status="running", error=None, pid=os.getpid())
+
+    try:
+        diarizer = None
+        if segment_diarizer_fn is None:
+            import senko
+
+            diarizer = senko.Diarizer(device="auto", warmup=False, quiet=True)
+
+        want_part_transcribe = bool(transcribe and not (transcript_json and transcript_json.expanduser().exists()))
+        is_multi = len(segments_meta) > 1
+        ckpt_dir = Path(f"{out_prefix}.diarize_parts") if is_multi else None
+        if ckpt_dir is not None:
+            ckpt_dir.mkdir(parents=True, exist_ok=True)
+
+        part_results: list[dict[str, Any]] = []
+        for seg in sorted(segments_meta, key=lambda s: int(s["index"])):
+            seg_idx = int(seg["index"])
+            seg_path = Path(str(seg["path"])).expanduser()
+            if not seg_path.is_absolute():
+                seg_path = (input_path.parent / seg_path).resolve()
+            if not seg_path.exists():
+                raise FileNotFoundError(f"Segment {seg_idx} audio file missing: {seg_path}")
+
+            seg_start = float(seg.get("start_sec", 0.0))
+            seg_end = float(seg.get("end_sec", 0.0))
+            seg_frames = int(seg.get("frames", 0))
+
+            ckpt_path = ckpt_dir / f"part{seg_idx:03d}.json" if ckpt_dir is not None else None
+            if resume and ckpt_path is not None and ckpt_path.exists():
+                try:
+                    cached = json.loads(ckpt_path.read_text(encoding="utf-8"))
+                    if (
+                        int(cached.get("frames", -1)) == seg_frames
+                        and (not want_part_transcribe or cached.get("transcribed") is True)
+                    ):
+                        part_results.append(cached)
+                        continue
+                except Exception:
+                    pass
+
+            if is_multi and all_doa_frames:
+                seg_doa = slice_doa_frames(all_doa_frames, all_doa_times, seg_start, seg_end)
+            else:
+                seg_doa = all_doa_frames or None
+
+            if segment_diarizer_fn is not None:
+                part_res = segment_diarizer_fn(
+                    seg_path,
+                    doa_frames=seg_doa,
+                    channel=channel,
+                    speakers=speakers,
+                    doa_weight=doa_weight,
+                    transcribe=want_part_transcribe,
+                    language=language,
+                    cfg=cfg,
+                )
+            else:
+                part_res = _diarize_single_wav(
+                    seg_path,
+                    diarizer=diarizer,
+                    doa_frames=seg_doa,
+                    channel=channel,
+                    speakers=speakers,
+                    doa_weight=doa_weight,
+                    transcribe=want_part_transcribe,
+                    language=language,
+                    cfg=cfg,
+                )
+
+            part_record = {
+                "index": seg_idx,
+                "path": str(seg_path),
+                "start_sec": seg_start,
+                "end_sec": seg_end,
+                "frames": seg_frames,
+                **part_res,
+            }
+            if ckpt_path is not None:
+                atomic_write_json(ckpt_path, part_record)
+            part_results.append(part_record)
+
+        if is_multi:
+            diar_segs, centroids, part_words, part_maps, dropped_hallucinations = stitch_segment_speakers(
+                part_results,
+                stitch_threshold=stitch_threshold,
+                max_speakers=speakers,
+            )
+            methods = sorted(set(str(p.get("method", "")) for p in part_results if p.get("method")))
+            method = f"segmented({len(part_results)}):{'+'.join(methods[:2])}"
+            doa_meta: Any = {
+                "clock_drift_alignment": doa_clock_align_meta,
+                "parts": [
+                    {"index": p["index"], "doa_fusion": p.get("doa_fusion")}
+                    for p in part_results
+                    if p.get("doa_fusion") is not None
+                ],
+                "speaker_maps": part_maps,
+            }
+        else:
+            p0 = part_results[0]
+            if not p0.get("segments") and not p0.get("words") and p0.get("method") == "senko-coreml-silent":
+                raise RuntimeError("No speech detected.")
+            diar_segs = p0.get("segments") or []
+            centroids = {
+                k: np.asarray(v, dtype=np.float32)
+                for k, v in (p0.get("centroids") or {}).items()
+            }
+            part_words = p0.get("words") or []
+            dropped_hallucinations = int(p0.get("dropped_hallucinations", 0))
+            method = str(p0.get("method") or "senko-coreml")
+            doa_meta = p0.get("doa_fusion")
+            if isinstance(doa_meta, dict) and doa_clock_align_meta is not None:
+                doa_meta = {**doa_meta, "clock_drift_alignment": doa_clock_align_meta}
+
+        name_map: dict[str, str] = {}
+        profile_scores: dict[str, dict[str, float]] = {}
+        if profiles_path and profiles_path.expanduser().exists() and centroids:
+            profiles = json.loads(profiles_path.expanduser().read_text(encoding="utf-8"))
+            name_map, profile_scores = match_profiles(centroids, profiles)
+
+        turns = None
+        if transcript_json and transcript_json.expanduser().exists():
+            ext_words, ext_dropped = load_external_transcript_words(transcript_json.expanduser())
+            dropped_hallucinations += ext_dropped
+            turns = align_words_to_diarization(ext_words, diar_segs, name_map)
+        elif transcribe:
+            turns = align_words_to_diarization(part_words, diar_segs, name_map)
+
+        payload: dict[str, Any] = {
+            "session_id": stem,
+            "audio": str(input_path),
+            "segment_count": len(segments_meta),
+            "source_segments": [
+                {
+                    "index": int(s["index"]),
+                    "path": str(s["path"]),
+                    "start_sec": float(s.get("start_sec", 0.0)),
+                    "end_sec": float(s.get("end_sec", 0.0)),
+                }
+                for s in segments_meta
+            ],
+            "method": method,
+            "elapsed_seconds": round(time.time() - t0, 2),
+            "speakers": len(centroids),
+            "name_map": name_map,
+            "profile_scores": profile_scores,
+            "doa_fusion": doa_meta,
+            "dropped_hallucinations": dropped_hallucinations,
+            "segments": diar_segs,
+            "turns": turns,
+        }
+        json_out = Path(f"{out_prefix}.diarized.json")
+        atomic_write_json(json_out, payload)
+
+        txt_out = None
+        if turns is not None:
+            txt_out = Path(f"{out_prefix}.diarized.txt")
+            lines = [f"# Speaker-Diarized Transcript ({stem}, {method})\n"]
+            for t in turns:
+                lines.append(f"[{format_mmss(t['start'])}–{format_mmss(t['end'])}] {t['speaker']}: {t['text']}")
+            txt_tmp = txt_out.with_suffix(".txt.tmp")
+            txt_tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            txt_tmp.replace(txt_out)
+
+        _update_manifest_status(
+            manifest_path,
+            status="completed",
+            json_out=str(json_out),
+            txt_out=str(txt_out) if txt_out else None,
+            error=None,
+            pid=None,
+        )
+        payload["json_out"] = str(json_out)
+        payload["txt_out"] = str(txt_out) if txt_out else None
+        return payload
+    except Exception as exc:
+        _update_manifest_status(manifest_path, status="failed", error=str(exc), pid=None)
+        raise
+    finally:
+        diarize_lock.release()
+
+
+def resume_pending_diarizations(
+    recordings_dir: Path,
+    *,
+    transcribe: bool = True,
+    language: str | None = None,
+    dry_run: bool = False,
+    cfg: AppConfig | None = None,
+    active_lock_path: Path | None = None,
+    diarize_fn: Callable[..., dict[str, Any]] | None = None,
+    pid_alive_fn: Callable[[int], bool] | None = None,
+) -> dict[str, Any]:
+    """Reconcile crashed recordings and resume all pending/interrupted/failed Track-2 diarizations."""
+    cfg = cfg or load_config()
+    rec_dir = Path(recordings_dir).expanduser()
+    reconciled = reconcile_interrupted_recordings(
+        rec_dir,
+        active_lock_path=active_lock_path or (cfg.bus_dir / "recorder.lock"),
+        pid_alive_fn=pid_alive_fn,
+    )
+    pending = find_pending_diarizations(rec_dir, pid_alive_fn=pid_alive_fn)
+    report: dict[str, Any] = {
+        "recordings_dir": str(rec_dir),
+        "reconciled": reconciled,
+        "pending_count": len(pending),
+        "pending": pending,
+        "completed": [],
+        "failed": [],
+        "skipped_busy": [],
+    }
+    if dry_run or not pending:
+        return report
+
+    runner = diarize_fn or run_offline_diarization
+    for item in pending:
+        mpath = Path(item["manifest_path"])
+        eff_lang = language or item.get("language") or cfg.language
+        doa_p = Path(item["doa_jsonl"]) if item.get("doa_jsonl") else None
+        try:
+            res = runner(
+                mpath,
+                doa_path=doa_p if (doa_p and doa_p.exists()) else None,
+                transcribe=transcribe,
+                language=eff_lang,
+                resume=True,
+                cfg=cfg,
+            )
+            report["completed"].append(
+                {
+                    "session_id": item["session_id"],
+                    "manifest_path": str(mpath),
+                    "json_out": res.get("json_out"),
+                    "txt_out": res.get("txt_out"),
+                }
+            )
+        except RecorderAlreadyRunningError:
+            report["skipped_busy"].append(item["session_id"])
+        except Exception as exc:
+            report["failed"].append(
+                {
+                    "session_id": item["session_id"],
+                    "manifest_path": str(mpath),
+                    "error": str(exc),
+                }
+            )
+    return report

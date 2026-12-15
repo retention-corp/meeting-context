@@ -16,8 +16,16 @@ from .doctor import format_doctor_text, run_doctor
 from .live_stt import LiveTranscriptEvent, create_stt_bridge
 from .live_tagger import LiveSpeakerTagger, RingAudioBuffer, SenkoCoreMLEmbedder
 from .mcp_server import main as mcp_main
-from .offline_diarize import run_offline_diarization
+from .offline_diarize import resume_pending_diarizations, run_offline_diarization
 from .recorder import inspect_system, run_record
+from .storage import (
+    DEFAULT_MAX_SEGMENT_BYTES,
+    DEFAULT_MAX_SEGMENT_SEC,
+    DEFAULT_MIN_FREE_BYTES,
+    list_sessions,
+    reconcile_interrupted_recordings,
+    recover_raw_pcm_wav,
+)
 from .xvf3800 import XVF3800Control
 
 
@@ -138,6 +146,9 @@ def cmd_record(args: argparse.Namespace) -> int:
         transcribe=args.transcribe,
         language=args.language,
         status_json=args.status_json,
+        segment_sec=args.segment_sec,
+        max_segment_bytes=args.max_segment_bytes,
+        min_free_bytes=int(args.min_free_mb * 1024 * 1024),
         cfg=cfg,
     )
 
@@ -155,11 +166,108 @@ def cmd_diarize(args: argparse.Namespace) -> int:
         transcript_json=Path(args.transcript_json) if args.transcript_json else None,
         language=args.language or cfg.language,
         out_prefix=Path(args.out_prefix) if args.out_prefix else None,
+        resume=not args.no_resume,
+        stitch_threshold=args.stitch_threshold,
         cfg=cfg,
     )
-    print(f"Saved: {res['json_out']} ({res['speakers']} speakers, {res['elapsed_seconds']}s, method={res['method']}, dropped_hallucinations={res['dropped_hallucinations']})")
+    print(
+        f"Saved: {res['json_out']} ({res['speakers']} speakers, {res['segment_count']} part(s), "
+        f"{res['elapsed_seconds']}s, method={res['method']}, dropped_hallucinations={res['dropped_hallucinations']})"
+    )
     if res.get("txt_out"):
         print(f"Saved: {res['txt_out']} ({len(res.get('turns') or [])} turns)")
+    return 0
+
+
+def cmd_recover(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    manifest = recover_raw_pcm_wav(
+        Path(args.wav),
+        Path(args.out_dir),
+        stem=args.stem,
+        doa_path=Path(args.doa) if args.doa else None,
+        segment_sec=args.segment_sec,
+        max_segment_bytes=args.max_segment_bytes,
+        channels=args.channels,
+        sample_rate=args.sample_rate,
+        sample_width=args.sample_width,
+        verify_sha256=not args.no_verify_sha256,
+        language=args.language or cfg.language,
+    )
+    if args.json:
+        print(json.dumps(manifest, ensure_ascii=False, indent=2))
+    else:
+        rec = manifest["recovery"]
+        print(
+            f"Recovered {manifest['segment_count']} valid WAV part(s) "
+            f"({manifest['wav_duration_sec']}s, {rec['recovered_frames']} frames, verified={rec['verified']})"
+        )
+        print(f"Manifest: {manifest['manifest_path']}")
+        print(f"Next: {manifest['retry_command']}")
+    return 0
+
+
+def cmd_sessions(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    rec_dir = Path(args.recordings_dir).expanduser() if args.recordings_dir else cfg.recordings_dir
+    items = list_sessions(rec_dir)
+    if args.json:
+        print(json.dumps(items, ensure_ascii=False, indent=2))
+        return 0
+    if not items:
+        print(f"No sessions found in {rec_dir}")
+        return 0
+    for s in items:
+        err_tag = f" | ERROR: {s['error']}" if s.get("error") else ""
+        print(
+            f"{s['session_id']} | storage={s['storage_status']} | diarization={s['diarization_status']} "
+            f"| parts={s['segment_count']} | dur={s['wav_duration_sec']:.1f}s{err_tag}"
+        )
+    return 0
+
+
+def cmd_resume_pending(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    rec_dir = Path(args.recordings_dir).expanduser() if args.recordings_dir else cfg.recordings_dir
+    report = resume_pending_diarizations(
+        rec_dir,
+        transcribe=not args.no_transcribe,
+        language=args.language,
+        dry_run=args.dry_run,
+        cfg=cfg,
+    )
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        print(
+            f"Reconciled={len(report['reconciled'])} | Pending={report['pending_count']} "
+            f"| Completed={len(report['completed'])} | Failed={len(report['failed'])} "
+            f"| Busy={len(report['skipped_busy'])}"
+        )
+        for item in report["pending"]:
+            print(
+                f"  - {item['session_id']} ({item['storage_status']} / {item['diarization_status']}, "
+                f"{item['segment_count']} part(s), {item['wav_duration_sec']:.1f}s)"
+            )
+    return 1 if report["failed"] else 0
+
+
+def cmd_repair(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    rec_dir = Path(args.recordings_dir).expanduser() if args.recordings_dir else cfg.recordings_dir
+    reconciled = reconcile_interrupted_recordings(
+        rec_dir,
+        active_lock_path=cfg.bus_dir / "recorder.lock",
+    )
+    if args.json:
+        print(json.dumps({"recordings_dir": str(rec_dir), "reconciled": reconciled}, ensure_ascii=False, indent=2))
+    else:
+        if not reconciled:
+            print(f"No interrupted recording manifests found in {rec_dir}")
+        else:
+            print(f"Reconciled {len(reconciled)} interrupted recording(s):")
+            for r in reconciled:
+                print(f"  - {r['session_id']}: {r['storage_status']} ({r['segment_count']} part(s), {r['wav_duration_sec']:.1f}s)")
     return 0
 
 
@@ -364,10 +472,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec.add_argument("--auto-diarize", action="store_true")
     p_rec.add_argument("--transcribe", action="store_true")
     p_rec.add_argument("--language", default=None)
+    p_rec.add_argument("--segment-sec", type=float, default=DEFAULT_MAX_SEGMENT_SEC, help="Rotate WAV segment every N seconds (default 3600)")
+    p_rec.add_argument("--max-segment-bytes", type=int, default=DEFAULT_MAX_SEGMENT_BYTES, help="Hard byte cap per WAV segment strictly below 4 GiB RIFF limit")
+    p_rec.add_argument("--min-free-mb", type=float, default=DEFAULT_MIN_FREE_BYTES / (1024 * 1024), help="Minimum free disk space in MiB before stopping gracefully")
     p_rec.add_argument("--status-json", action="store_true")
     p_rec.set_defaults(func=cmd_record)
 
-    p_dia = sub.add_parser("diarize", help="Run canonical offline Track-2 diarization + optional Whisper")
+    p_dia = sub.add_parser("diarize", help="Run canonical offline Track-2 diarization + optional Whisper on a WAV or .meta.json manifest")
     p_dia.add_argument("audio")
     p_dia.add_argument("--doa", default=None)
     p_dia.add_argument("--channel", type=int, default=0)
@@ -382,7 +493,43 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_dia.add_argument("--language", default=None)
     p_dia.add_argument("--out-prefix", default=None)
+    p_dia.add_argument("--resume", action="store_true", default=True, help="Reuse completed segment checkpoints (default: on)")
+    p_dia.add_argument("--no-resume", action="store_true", help="Re-run all segments from scratch")
+    p_dia.add_argument("--stitch-threshold", type=float, default=0.62, help="CAM++ cosine threshold for cross-segment speaker matching")
     p_dia.set_defaults(func=cmd_diarize)
+
+    p_rcv = sub.add_parser("recover", help="Non-destructively recover an overflowed (4 GiB+) or truncated-header WAV into valid segmented WAVs")
+    p_rcv.add_argument("wav")
+    p_rcv.add_argument("--out-dir", required=True)
+    p_rcv.add_argument("--stem", default=None)
+    p_rcv.add_argument("--doa", default=None)
+    p_rcv.add_argument("--segment-sec", type=float, default=DEFAULT_MAX_SEGMENT_SEC)
+    p_rcv.add_argument("--max-segment-bytes", type=int, default=DEFAULT_MAX_SEGMENT_BYTES)
+    p_rcv.add_argument("--channels", type=int, default=None)
+    p_rcv.add_argument("--sample-rate", type=int, default=None)
+    p_rcv.add_argument("--sample-width", type=int, default=None)
+    p_rcv.add_argument("--language", default=None)
+    p_rcv.add_argument("--no-verify-sha256", action="store_true")
+    p_rcv.add_argument("--json", action="store_true")
+    p_rcv.set_defaults(func=cmd_recover)
+
+    p_ses = sub.add_parser("sessions", help="List recordings as unified logical sessions with storage and diarization status")
+    p_ses.add_argument("--recordings-dir", default=None)
+    p_ses.add_argument("--json", action="store_true")
+    p_ses.set_defaults(func=cmd_sessions)
+
+    p_res = sub.add_parser("resume-pending", help="Reconcile interrupted sessions and resume pending/failed offline diarizations")
+    p_res.add_argument("--recordings-dir", default=None)
+    p_res.add_argument("--language", default=None)
+    p_res.add_argument("--no-transcribe", action="store_true")
+    p_res.add_argument("--dry-run", action="store_true")
+    p_res.add_argument("--json", action="store_true")
+    p_res.set_defaults(func=cmd_resume_pending)
+
+    p_rep_s = sub.add_parser("repair", help="Reconcile manifests left in 'recording' state after SIGKILL or power loss")
+    p_rep_s.add_argument("--recordings-dir", default=None)
+    p_rep_s.add_argument("--json", action="store_true")
+    p_rep_s.set_defaults(func=cmd_repair)
 
     p_rep = sub.add_parser("replay", help="Replay audio file through live STT + live speaker tagger + bus")
     p_rep.add_argument("audio")

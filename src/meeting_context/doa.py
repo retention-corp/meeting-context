@@ -66,3 +66,60 @@ def summarize_doa_window(
     mean_deg, r = circular_stats_deg(angles)
     has_overlap = overlap_frames >= 2
     return mean_deg, r, has_overlap
+
+
+def align_doa_clock_to_audio(
+    doa_frames: Sequence[dict],
+    audio_duration_sec: float,
+    *,
+    min_drift_sec: float = 1.0,
+    max_drift_ratio: float = 0.02,
+) -> tuple[list[dict], dict[str, object]]:
+    """Linearly align legacy monotonic-clock DoA frames to the audio sample timeline within a safe crystal-drift band.
+
+    Only applies scaling when |raw_drift| >= min_drift_sec AND |audio_dur / doa_dur - 1.0| <= max_drift_ratio
+    so truncated DoA logs (e.g. mid-session USB unplug) are never warped.
+    """
+    frames_list = list(doa_frames)
+    if not frames_list or audio_duration_sec <= 0.0:
+        return frames_list, {"applied": False, "reason": "no_doa_or_duration"}
+
+    doa_max_t = float(frames_list[-1].get("t_sec", 0.0))
+    if doa_max_t <= 0.0:
+        return frames_list, {"applied": False, "reason": "zero_doa_span"}
+
+    raw_drift = doa_max_t - float(audio_duration_sec)
+    scale = float(audio_duration_sec) / doa_max_t
+    ratio_err = abs(scale - 1.0)
+
+    if abs(raw_drift) < min_drift_sec:
+        return frames_list, {
+            "applied": False,
+            "reason": "within_tolerance",
+            "raw_drift_sec": round(raw_drift, 3),
+            "scale": round(scale, 6),
+        }
+
+    if ratio_err > max_drift_ratio:
+        return frames_list, {
+            "applied": False,
+            "reason": "ratio_out_of_clock_drift_band",
+            "raw_drift_sec": round(raw_drift, 3),
+            "doa_duration_sec": round(doa_max_t, 3),
+            "audio_duration_sec": round(float(audio_duration_sec), 3),
+            "scale": round(scale, 6),
+        }
+
+    aligned: list[dict] = []
+    for fr in frames_list:
+        item = dict(fr)
+        item["t_sec"] = round(float(fr["t_sec"]) * scale, 4)
+        aligned.append(item)
+
+    return aligned, {
+        "applied": True,
+        "raw_drift_sec": round(raw_drift, 3),
+        "doa_duration_sec": round(doa_max_t, 3),
+        "audio_duration_sec": round(float(audio_duration_sec), 3),
+        "scale": round(scale, 6),
+    }

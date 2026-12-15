@@ -8,6 +8,7 @@ import socket
 import threading
 import urllib.error
 import urllib.request
+from collections import deque
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -68,6 +69,7 @@ class LiveMeetingBus:
         self._recent_turns: list[dict[str, Any]] = []
         self._seq = 0
         self._push_errors = 0
+        self._stop_push = threading.Event()
         self._push_q: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=500)
         self._push_thread: threading.Thread | None = None
         if self.hub_url:
@@ -111,7 +113,12 @@ class LiveMeetingBus:
         self._enqueue_push({"op": "start", "meta": payload})
         return payload
 
-    def heartbeat(self, speakers: dict[str, Any] | None = None, doa_deg: int | None = None) -> None:
+    def heartbeat(
+        self,
+        speakers: dict[str, Any] | None = None,
+        doa_deg: int | None = None,
+        stt_dropped_chunks: int | None = None,
+    ) -> None:
         with self._lock:
             if not self._meta or self._meta.get("status") != "live":
                 return
@@ -120,6 +127,8 @@ class LiveMeetingBus:
                 self._meta["speakers"] = speakers
             if doa_deg is not None:
                 self._meta["last_doa_deg"] = doa_deg
+            if stt_dropped_chunks is not None:
+                self._meta["stt_dropped_chunks"] = int(stt_dropped_chunks)
             _atomic_write_text(self.meta_path, json.dumps(self._meta, ensure_ascii=False, indent=2) + "\n")
             meta_copy = dict(self._meta)
         self._enqueue_push({"op": "heartbeat", "meta": meta_copy})
@@ -187,6 +196,8 @@ class LiveMeetingBus:
         *,
         canonical_txt: str | None = None,
         canonical_json: str | None = None,
+        error: str | None = None,
+        stt_dropped_chunks: int | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             self._meta["status"] = status
@@ -195,15 +206,20 @@ class LiveMeetingBus:
                 self._meta["canonical_txt"] = canonical_txt
             if canonical_json is not None:
                 self._meta["canonical_json"] = canonical_json
+            if error is not None:
+                self._meta["error"] = error
+            if stt_dropped_chunks is not None:
+                self._meta["stt_dropped_chunks"] = int(stt_dropped_chunks)
             self._flush_meta_and_summary_locked()
             meta_copy = dict(self._meta)
         self._enqueue_push({"op": "status", "meta": meta_copy})
         return meta_copy
 
     def close(self) -> None:
+        self._stop_push.set()
         if self._push_thread is not None:
             try:
-                self._push_q.put(None, timeout=1.0)
+                self._push_q.put_nowait(None)
             except queue.Full:
                 pass
             self._push_thread.join(timeout=3.0)
@@ -228,6 +244,8 @@ class LiveMeetingBus:
             item = self._push_q.get()
             if item is None:
                 break
+            if self._stop_push.is_set() and self._push_errors > 0:
+                break
             data = json.dumps(item, ensure_ascii=False).encode("utf-8")
             headers = {"Content-Type": "application/json; charset=utf-8"}
             if self.hub_token:
@@ -248,6 +266,8 @@ def render_summary_md(meta: dict[str, Any], recent_turns: list[dict[str, Any]]) 
     ]
     if meta.get("project_hint"):
         lines.append(f"- Project: `{meta['project_hint']}`")
+    if int(meta.get("stt_dropped_chunks") or 0) > 0:
+        lines.append(f"- Warning: live STT lagged and dropped `{int(meta['stt_dropped_chunks'])}` audio chunk(s) (raw WAV unaffected)")
     speakers = meta.get("speakers") or {}
     if speakers:
         spk_parts = []
@@ -406,6 +426,7 @@ def serve_hub(
     meta_path = bus_dir / "meta.json"
     turns_path = bus_dir / "current.jsonl"
     summary_path = bus_dir / "current-summary.md"
+    recent_turns: deque[dict[str, Any]] = deque(_load_all_turns(bus_dir)[-30:], maxlen=30)
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
@@ -466,6 +487,7 @@ def serve_hub(
                 if op == "start":
                     meta = body.get("meta") or {}
                     meta["updated_at"] = now_iso()
+                    recent_turns.clear()
                     turns_path.write_text("", encoding="utf-8")
                     _atomic_write_text(meta_path, json.dumps(meta, ensure_ascii=False, indent=2) + "\n")
                     _atomic_write_text(summary_path, render_summary_md(meta, []))
@@ -475,18 +497,22 @@ def serve_hub(
                     meta["updated_at"] = now_iso()
                     with turns_path.open("a", encoding="utf-8") as fp:
                         fp.write(json.dumps(turn, ensure_ascii=False) + "\n")
+                    recent_turns.append(turn)
                     _atomic_write_text(meta_path, json.dumps(meta, ensure_ascii=False, indent=2) + "\n")
-                    turns = _load_all_turns(bus_dir)
-                    _atomic_write_text(summary_path, render_summary_md(meta, turns[-30:]))
+                    _atomic_write_text(summary_path, render_summary_md(meta, list(recent_turns)))
                 elif op in ("heartbeat", "status"):
                     meta = body.get("meta") or {}
                     meta["updated_at"] = now_iso()
                     _atomic_write_text(meta_path, json.dumps(meta, ensure_ascii=False, indent=2) + "\n")
                     if op == "status":
-                        turns = _load_all_turns(bus_dir)
-                        _atomic_write_text(summary_path, render_summary_md(meta, turns[-30:]))
+                        _atomic_write_text(summary_path, render_summary_md(meta, list(recent_turns)))
                 elif op == "rename":
-                    rename_live_speaker(bus_dir, str(body.get("speaker_id", "")), str(body.get("new_name", "")))
+                    sid = str(body.get("speaker_id", ""))
+                    new_name = str(body.get("new_name", ""))
+                    if rename_live_speaker(bus_dir, sid, new_name):
+                        for t in recent_turns:
+                            if t.get("speaker_id") == sid or t.get("speaker") == sid:
+                                t["speaker"] = new_name
                 else:
                     self._send_json(400, {"error": f"unknown op {op}"})
                     return

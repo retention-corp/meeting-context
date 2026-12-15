@@ -156,14 +156,21 @@ class SubprocessSTTBridge:
         if self._stopped.is_set():
             return self._proc.returncode if self._proc else None
         self._stopped.set()
+        backpressured = False
         try:
             self._pcm_q.put(None, timeout=1.0)
         except queue.Full:
-            pass
+            backpressured = True
+        if backpressured and self._proc and self._proc.poll() is None:
+            self._proc.terminate()
+            try:
+                self._proc.wait(timeout=1.5)
+            except subprocess.TimeoutExpired:
+                self._proc.kill()
         if self._writer_t:
-            self._writer_t.join(timeout=3.0)
+            self._writer_t.join(timeout=1.0 if backpressured else 3.0)
         if self._reader_t:
-            self._reader_t.join(timeout=drain_timeout_sec)
+            self._reader_t.join(timeout=1.0 if backpressured else drain_timeout_sec)
         if self._proc:
             if self._proc.poll() is None:
                 self._proc.terminate()

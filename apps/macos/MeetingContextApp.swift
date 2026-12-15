@@ -50,6 +50,10 @@ enum L10n {
     static var statusCopyContext: String { t("📋 Copy Live Context", "📋 실시간 컨텍스트 복사") }
     static var statusOpenLatest: String { t("📄 Open Latest Transcript", "📄 최근 전사본 열기") }
     static var statusNoLatest: String { t("📄 No Latest Transcript", "📄 최근 전사본 없음") }
+    static func statusResumePending(_ count: Int) -> String {
+        t("🔄 Resume Pending Post-Processing (\(count))", "🔄 미완료 정본 전사 재개 (\(count)건)")
+    }
+    static var statusNoPending: String { t("✓ No Pending Post-Processing", "✓ 미완료 정본 전사 없음") }
     static var statusOpenFolder: String { t("📂 Open Recordings Folder", "📂 녹음 폴더 열기") }
     static var statusLaunchAtLogin: String { t("Launch at Login", "로그인 시 자동 실행") }
     static var statusQuit: String { t("Quit", "종료") }
@@ -149,17 +153,78 @@ enum L10n {
         t("Check System Settings > Privacy & Security > Microphone.", "시스템 설정 > 개인정보 보호 및 보안 > 마이크 권한을 확인하세요.")
     }
     static var clipTag: String { t(" · ⚠️Clip", " · ⚠️음량 큼") }
-    static func statusLive(time: String, doa: String, speakers: Int, clip: String) -> String {
+    static var lowDiskTag: String { t(" · ⚠️Low Disk", " · ⚠️디스크 부족") }
+    static var silenceTag: String { t(" · ⚠️Muted?", " · ⚠️무음 지속") }
+    static func statusLive(time: String, doa: String, speakers: Int, clip: String, disk: String, silence: String) -> String {
         t(
-            "🔴 Live · \(time) · DoA \(doa) · \(speakers) spk\(clip)",
-            "🔴 라이브 중 · \(time) · 방향 \(doa) · 화자 \(speakers)명\(clip)"
+            "🔴 Live · \(time) · DoA \(doa) · \(speakers) spk\(clip)\(disk)\(silence)",
+            "🔴 라이브 중 · \(time) · 방향 \(doa) · 화자 \(speakers)명\(clip)\(disk)\(silence)"
         )
     }
-    static func liveMetrics(rms: Double, doaRows: Int, turns: Int) -> String {
+    static func liveMetrics(rms: Double, doaRows: Int, turns: Int, segmentIndex: Int, sttDropped: Int) -> String {
+        let partTag = segmentIndex > 1 ? (UILang.current == .ko ? " · 파트 \(segmentIndex)" : " · Part \(segmentIndex)") : ""
+        let dropTag = sttDropped > 0 ? (UILang.current == .ko ? " · ⚠️자막지연 \(sttDropped)" : " · ⚠️STT drop \(sttDropped)") : ""
         if UILang.current == .ko {
-            return String(format: "RMS %.4f · DoA %d프레임 · 라이브 발화 %d건 공유 중", rms, doaRows, turns)
+            return String(format: "RMS %.4f · DoA %d프레임 · 라이브 발화 %d건 공유 중%@%@", rms, doaRows, turns, partTag, dropTag)
         }
-        return String(format: "RMS %.4f · DoA %d frames · %d live turns shared", rms, doaRows, turns)
+        return String(format: "RMS %.4f · DoA %d frames · %d live turns shared%@%@", rms, doaRows, turns, partTag, dropTag)
+    }
+    static var notifyLowDiskTitle: String { t("Low Disk Space Warning", "디스크 용량 부족 경고") }
+    static var notifySilenceTitle: String { t("Microphone Silence Detected", "마이크 무음 지속 감지") }
+    static var notifySleepSealedBanner: String {
+        t("💤 Mac slept · Recording safely sealed", "💤 맥북 절전으로 녹음을 안전하게 봉인했습니다")
+    }
+    static var notifySleepSealedDetail: String {
+        t("Audio was saved before sleep. Pending transcript resumes automatically on wake.", "절전 직전 오디오를 안전 저장했습니다. 깨어난 뒤 미완료 정본 전사가 자동 재개됩니다.")
+    }
+    static func notifyAutoResumingPending(_ count: Int) -> String {
+        t("Auto-resuming \(count) pending transcript(s) saved before sleep.", "절전·중단 전 저장된 미완료 정본 전사 \(count)건을 자동으로 이어서 처리합니다.")
+    }
+    static var notifyResumingTitle: String { t("Resuming Pending Transcripts", "미완료 정본 전사 재개") }
+    static var notifyResumeDoneTitle: String { t("Pending Transcripts Ready", "미완료 정본 전사 완료") }
+    static var quitRecordingTitle: String { t("Recording in Progress", "녹음이 진행 중입니다") }
+    static var quitRecordingBody: String {
+        t("Stop and safely seal the current audio before quitting? Post-processing will resume next launch.", "종료 전 현재 녹음을 안전하게 봉인할까요? 정본 전사는 다음 실행 시 자동으로 이어집니다.")
+    }
+    static var quitProcessingTitle: String { t("Post-Processing in Progress", "정본 전사가 진행 중입니다") }
+    static var quitProcessingBody: String {
+        t("Your audio is already saved safely. Quitting now pauses transcription and resumes automatically next launch.", "녹음 오디오는 이미 안전하게 저장되어 있습니다. 지금 종료하면 전사를 잠시 멈추고 다음 실행 시 이어서 완료합니다.")
+    }
+    static var quitStopAndQuitBtn: String { t("Save & Quit", "안전 봉인 후 종료") }
+    static var quitPauseAndQuitBtn: String { t("Pause & Quit", "잠시 멈추고 종료") }
+    static var quitCancelBtn: String { t("Cancel", "취소") }
+    static func alertUnexpectedStopTitle() -> String {
+        t("Recording Stopped Unexpectedly", "녹음이 예기치 않게 중단되었습니다")
+    }
+    static func bannerUnexpectedStop(time: String, exitCode: Int32) -> String {
+        t(
+            "⚠️ Recording crashed at \(time) (exit \(exitCode))",
+            "⚠️ \(time)에 녹음이 비정상 종료되었습니다 (exit \(exitCode))"
+        )
+    }
+    static func bannerPostprocessFailed() -> String {
+        t(
+            "⚠️ Audio saved · Post-processing failed",
+            "⚠️ 오디오 저장 완료 · 정본 후처리 실패"
+        )
+    }
+    static func bannerStartFailed(exitCode: Int32) -> String {
+        t(
+            "⚠️ Recording failed to start (exit \(exitCode))",
+            "⚠️ 녹음을 시작하지 못했습니다 (exit \(exitCode))"
+        )
+    }
+    static func detailUnexpectedStop(logPath: String) -> String {
+        t(
+            "Recording stopped mid-session. Check recordings folder or log: \(logPath)",
+            "회의 도중 녹음이 중단되었습니다. 녹음 폴더와 로그를 확인하세요: \(logPath)"
+        )
+    }
+    static func detailAudioSavedRetry(_ retry: String) -> String {
+        t(
+            "Audio segments are safely saved. Retry: \(retry)",
+            "녹음 파일은 안전하게 저장되었습니다. 재시도: \(retry)"
+        )
     }
 
     static var statusProcessing: String {
@@ -248,7 +313,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var detectedSpeakers: Int = 0
     private var liveTurnsCount: Int = 0
     private var zeroWarn: Bool = false
+    private var silenceWarn: Bool = false
     private var clipWarn: Bool = false
+    private var diskWarn: Bool = false
+    private var sttDroppedChunks: Int = 0
+    private var activeSegmentIndex: Int = 1
+    private var userRequestedStop: Bool = false
+    private var sleepSealedDuringRecording: Bool = false
+    private var receivedDoneEvent: Bool = false
+    private var receivedErrorEvent: Bool = false
+    private var lastErrorBanner: String? = nil
+    private var lastErrorDetail: String? = nil
+    private var lastErrorStorageSaved: Bool = false
+    private var pendingResumeCount: Int = 0
+    private var sleepActivityToken: NSObjectProtocol? = nil
     private var latestTxtPath: String? = nil
 
     private var finalizedLines: [String] = []
@@ -279,6 +357,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var statusInfoItem: NSMenuItem!
     private var toggleRecordItem: NSMenuItem!
     private var openLatestItem: NSMenuItem!
+    private var resumePendingItem: NSMenuItem!
     private var loginItemMenu: NSMenuItem!
 
     private var selectedLanguage: String {
@@ -399,11 +478,111 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         requestMicPermissionIfNeeded()
         updateUI()
         checkHardwareAsync()
+        registerSleepWakeNotifications()
+        scanAndMaybeResumePending(autoStart: autoProcess)
         showWindow()
 
         pollTimer = Timer.scheduledTimer(withTimeInterval: 10.0, repeats: true) { [weak self] _ in
             guard let self = self, self.state == .idle else { return }
             self.checkHardwareAsync()
+        }
+    }
+
+    private func beginSleepPrevention(reason: String) {
+        if sleepActivityToken != nil { return }
+        sleepActivityToken = ProcessInfo.processInfo.beginActivity(
+            options: [.idleSystemSleepDisabled, .suddenTerminationDisabled, .userInitiated],
+            reason: reason
+        )
+    }
+
+    private func endSleepPrevention() {
+        if let tok = sleepActivityToken {
+            ProcessInfo.processInfo.endActivity(tok)
+            sleepActivityToken = nil
+        }
+    }
+
+    private func registerSleepWakeNotifications() {
+        let nc = NSWorkspace.shared.notificationCenter
+        nc.addObserver(self, selector: #selector(onSystemWillSleep(_:)), name: NSWorkspace.willSleepNotification, object: nil)
+        nc.addObserver(self, selector: #selector(onSystemDidWake(_:)), name: NSWorkspace.didWakeNotification, object: nil)
+    }
+
+    @objc private func onSystemWillSleep(_ note: Notification) {
+        appendLog("System willSleepNotification received (state=\(state))")
+        if state == .recording, let proc = activeProcess, proc.isRunning {
+            sleepSealedDuringRecording = true
+            userRequestedStop = true
+            kill(proc.processIdentifier, SIGUSR1)
+            let deadline = Date().addingTimeInterval(1.2)
+            while proc.isRunning && Date() < deadline {
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+        }
+    }
+
+    @objc private func onSystemDidWake(_ note: Notification) {
+        appendLog("System didWakeNotification received (state=\(state), sleepSealed=\(sleepSealedDuringRecording))")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            guard let self = self else { return }
+            self.checkHardwareAsync()
+            if self.sleepSealedDuringRecording {
+                self.sleepSealedDuringRecording = false
+                self.lastErrorStorageSaved = true
+                self.lastErrorBanner = L10n.notifySleepSealedBanner
+                self.lastErrorDetail = L10n.notifySleepSealedDetail
+                self.updateUI()
+                self.notify(title: L10n.notifySleepSealedBanner, body: L10n.notifySleepSealedDetail)
+            }
+            self.scanAndMaybeResumePending(autoStart: self.autoProcess)
+        }
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if state == .recording {
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.messageText = L10n.quitRecordingTitle
+            alert.informativeText = L10n.quitRecordingBody
+            alert.alertStyle = .warning
+            alert.addButton(withTitle: L10n.quitStopAndQuitBtn)
+            alert.addButton(withTitle: L10n.quitCancelBtn)
+            if alert.runModal() != .alertFirstButtonReturn {
+                return .terminateCancel
+            }
+            if let proc = activeProcess, proc.isRunning {
+                userRequestedStop = true
+                kill(proc.processIdentifier, SIGUSR1)
+                let deadline = Date().addingTimeInterval(3.5)
+                while proc.isRunning && Date() < deadline {
+                    Thread.sleep(forTimeInterval: 0.1)
+                }
+            }
+        } else if state == .processing {
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.messageText = L10n.quitProcessingTitle
+            alert.informativeText = L10n.quitProcessingBody
+            alert.alertStyle = .informational
+            alert.addButton(withTitle: L10n.quitPauseAndQuitBtn)
+            alert.addButton(withTitle: L10n.quitCancelBtn)
+            if alert.runModal() != .alertFirstButtonReturn {
+                return .terminateCancel
+            }
+        }
+        return .terminateNow
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        endSleepPrevention()
+        if let proc = activeProcess, proc.isRunning {
+            kill(proc.processIdentifier, state == .recording ? SIGUSR1 : SIGINT)
+            let deadline = Date().addingTimeInterval(3.5)
+            while proc.isRunning && Date() < deadline {
+                Thread.sleep(forTimeInterval: 0.1)
+            }
+            if proc.isRunning { proc.terminate() }
         }
     }
 
@@ -415,17 +594,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         window.orderOut(nil)
         return false
-    }
-
-    func applicationWillTerminate(_ notification: Notification) {
-        if let proc = activeProcess, proc.isRunning {
-            kill(proc.processIdentifier, SIGINT)
-            let deadline = Date().addingTimeInterval(3.5)
-            while proc.isRunning && Date() < deadline {
-                Thread.sleep(forTimeInterval: 0.1)
-            }
-            if proc.isRunning { proc.terminate() }
-        }
     }
 
     private func makeDockIcon(recording: Bool) -> NSImage {
@@ -491,6 +659,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         openLatestItem = NSMenuItem(title: L10n.statusOpenLatest, action: #selector(onOpenLatest), keyEquivalent: "")
         openLatestItem.target = self
         menu.addItem(openLatestItem)
+
+        resumePendingItem = NSMenuItem(title: L10n.statusNoPending, action: #selector(onResumePending), keyEquivalent: "")
+        resumePendingItem.target = self
+        resumePendingItem.isEnabled = false
+        menu.addItem(resumePendingItem)
 
         let openFolderItem = NSMenuItem(title: L10n.statusOpenFolder, action: #selector(onOpenFolder), keyEquivalent: "")
         openFolderItem.target = self
@@ -725,7 +898,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func formatMMSS(_ seconds: Double) -> String {
         let total = max(0, Int(seconds))
-        return String(format: "%02d:%02d", total / 60, total % 60)
+        let h = total / 3600
+        let m = (total % 3600) / 60
+        let s = total % 60
+        if h > 0 {
+            return String(format: "%02d:%02d:%02d", h, m, s)
+        }
+        return String(format: "%02d:%02d", m, s)
     }
 
     private func refreshTranscriptView() {
@@ -759,18 +938,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let button = statusItem.button {
             switch state {
             case .idle:
-                let symName = connected ? "mic.fill" : "mic.slash"
-                if let sym = NSImage(systemSymbolName: symName, accessibilityDescription: "MeetingContext") {
-                    sym.isTemplate = true
-                    button.image = sym
-                    button.title = ""
+                if lastErrorBanner != nil {
+                    button.image = nil
+                    button.title = "⚠️"
                 } else {
-                    button.title = connected ? "🎙️" : "🔇"
+                    let symName = connected ? "mic.fill" : "mic.slash"
+                    if let sym = NSImage(systemSymbolName: symName, accessibilityDescription: "MeetingContext") {
+                        sym.isTemplate = true
+                        button.image = sym
+                        button.title = ""
+                    } else {
+                        button.title = connected ? "🎙️" : "🔇"
+                    }
                 }
             case .recording:
                 button.image = nil
                 let tStr = formatMMSS(lastElapsed)
-                button.title = zeroWarn ? "⚠️\(tStr)" : "🔴\(tStr)"
+                button.title = (zeroWarn || diskWarn || silenceWarn) ? "⚠️\(tStr)" : "🔴\(tStr)"
             case .processing:
                 button.image = nil
                 button.title = "⏳"
@@ -782,7 +966,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             NSApp.applicationIconImage = makeDockIcon(recording: false)
             levelBar.doubleValue = 0.0
             let sttTag = liveSttReady ? L10n.sttReady : L10n.sttMissing
-            if connected {
+            if let errBanner = lastErrorBanner {
+                statusLabel.stringValue = errBanner
+                statusLabel.textColor = lastErrorStorageSaved ? .systemOrange : .systemRed
+                statusInfoItem.title = errBanner
+                liveMetricLabel.stringValue = lastErrorDetail ?? L10n.detailUnexpectedStop(logPath: logPath)
+            } else if connected {
                 statusLabel.stringValue = L10n.statusConnected(fw: fwVersion, ch: channels, stt: sttTag)
                 statusLabel.textColor = NSColor.systemGreen
                 statusInfoItem.title = statusLabel.stringValue
@@ -817,9 +1006,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 liveMetricLabel.stringValue = L10n.silentHint
             } else {
                 let clipTag = clipWarn ? L10n.clipTag : ""
-                statusLabel.stringValue = L10n.statusLive(time: tStr, doa: doaStr, speakers: detectedSpeakers, clip: clipTag)
-                statusLabel.textColor = .systemRed
-                liveMetricLabel.stringValue = L10n.liveMetrics(rms: lastRms, doaRows: lastDoaRows, turns: liveTurnsCount)
+                let diskTag = diskWarn ? L10n.lowDiskTag : ""
+                let silTag = silenceWarn ? L10n.silenceTag : ""
+                statusLabel.stringValue = L10n.statusLive(time: tStr, doa: doaStr, speakers: detectedSpeakers, clip: clipTag, disk: diskTag, silence: silTag)
+                statusLabel.textColor = (diskWarn || silenceWarn) ? .systemOrange : .systemRed
+                liveMetricLabel.stringValue = L10n.liveMetrics(rms: lastRms, doaRows: lastDoaRows, turns: liveTurnsCount, segmentIndex: activeSegmentIndex, sttDropped: sttDroppedChunks)
             }
             primaryButton.title = autoProcess ? L10n.stopFinalizeButton : L10n.stopMeetingButton
             primaryButton.isEnabled = true
@@ -857,6 +1048,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             openLatestItem.title = L10n.statusOpenLatestNamed((p as NSString).lastPathComponent)
         } else {
             openLatestItem.title = L10n.statusNoLatest
+        }
+
+        if pendingResumeCount > 0 {
+            resumePendingItem.title = L10n.statusResumePending(pendingResumeCount)
+            resumePendingItem.isEnabled = (state == .idle)
+        } else {
+            resumePendingItem.title = L10n.statusNoPending
+            resumePendingItem.isEnabled = false
         }
     }
 
@@ -967,11 +1166,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         detectedSpeakers = 0
         liveTurnsCount = 0
         zeroWarn = false
+        silenceWarn = false
         clipWarn = false
+        diskWarn = false
+        sttDroppedChunks = 0
+        activeSegmentIndex = 1
+        userRequestedStop = false
+        sleepSealedDuringRecording = false
+        receivedDoneEvent = false
+        receivedErrorEvent = false
+        lastErrorBanner = nil
+        lastErrorDetail = nil
+        lastErrorStorageSaved = false
         finalizedLines = []
         currentPartialLine = ""
         refreshTranscriptView()
         state = .recording
+        beginSleepPrevention(reason: "MeetingContext active audio recording")
         activeProcess = proc
         updateUI()
 
@@ -1007,15 +1218,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 let wasState = self.state
+                let elapsedAtExit = self.lastElapsed
+                let stopWasRequested = self.userRequestedStop
+                let gotDone = self.receivedDoneEvent
+                let gotErr = self.receivedErrorEvent
                 self.activeProcess = nil
                 self.state = .idle
+                self.endSleepPrevention()
                 self.currentPartialLine = ""
                 self.refreshLatestTranscript()
                 self.refreshTranscriptView()
-                self.updateUI()
-                self.checkHardwareAsync()
-                if p.terminationStatus != 0 && wasState == .recording {
-                    self.notify(title: L10n.notifyErrorTitle, body: L10n.notifyStartFailedBody)
+
+                let unexpectedExit = (p.terminationStatus != 0) || (wasState == .recording && !stopWasRequested && !gotDone)
+                if unexpectedExit {
+                    if !gotErr {
+                        if wasState == .processing {
+                            self.lastErrorStorageSaved = true
+                            self.lastErrorBanner = L10n.bannerPostprocessFailed()
+                            self.lastErrorDetail = L10n.detailUnexpectedStop(logPath: self.logPath)
+                        } else if elapsedAtExit >= 1.0 {
+                            self.lastErrorStorageSaved = false
+                            self.lastErrorBanner = L10n.bannerUnexpectedStop(time: self.formatMMSS(elapsedAtExit), exitCode: p.terminationStatus)
+                            self.lastErrorDetail = L10n.detailUnexpectedStop(logPath: self.logPath)
+                        } else {
+                            self.lastErrorStorageSaved = false
+                            self.lastErrorBanner = L10n.bannerStartFailed(exitCode: p.terminationStatus)
+                            self.lastErrorDetail = L10n.notifyStartFailedBody
+                        }
+                    }
+                    self.updateUI()
+                    self.checkHardwareAsync()
+                    let title = elapsedAtExit >= 1.0 ? L10n.alertUnexpectedStopTitle() : L10n.notifyErrorTitle
+                    let body = self.lastErrorDetail ?? L10n.notifyStartFailedBody
+                    if !gotErr {
+                        self.notify(title: title, body: body)
+                    }
+                    if elapsedAtExit >= 1.0 || wasState == .processing {
+                        self.showWindow()
+                        self.showAlert(title: title, body: "\(self.lastErrorBanner ?? title)\n\n\(body)")
+                    }
+                } else {
+                    self.updateUI()
+                    self.checkHardwareAsync()
                 }
             }
         }
@@ -1029,6 +1273,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         } catch {
             activeProcess = nil
             state = .idle
+            endSleepPrevention()
             updateUI()
             showAlert(title: L10n.alertLaunchFailTitle, body: error.localizedDescription)
         }
@@ -1049,8 +1294,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self.liveTurnsCount = (obj["live_turns"] as? Int) ?? self.liveTurnsCount
             self.detectedSpeakers = (obj["detected_speakers"] as? Int) ?? self.detectedSpeakers
             self.zeroWarn = (obj["zero_warning"] as? Bool) ?? false
+            self.silenceWarn = (obj["silence_warning"] as? Bool) ?? false
             self.clipWarn = (obj["clip_warning"] as? Bool) ?? false
+            self.diskWarn = (obj["disk_warning"] as? Bool) ?? self.diskWarn
+            if let dropped = obj["stt_dropped_chunks"] as? Int {
+                self.sttDroppedChunks = dropped
+            }
+            if let segIdx = obj["segment_index"] as? Int, segIdx > 0 {
+                self.activeSegmentIndex = segIdx
+            }
             self.updateUI()
+        case "segment_rotated":
+            if let segIdx = obj["segment_index"] as? Int, segIdx > 0 {
+                self.activeSegmentIndex = segIdx
+                self.appendLog("Rotated WAV segment -> part \(segIdx)")
+            }
+            self.updateUI()
+        case "warning":
+            let code = (obj["code"] as? String) ?? ""
+            let msg = (obj["message"] as? String) ?? ""
+            if code.hasPrefix("low_disk") {
+                self.diskWarn = true
+                self.notify(title: L10n.notifyLowDiskTitle, body: msg)
+            } else if code == "sustained_silence" {
+                self.silenceWarn = true
+                self.notify(title: L10n.notifySilenceTitle, body: msg)
+            } else if code == "stt_backpressure", let dropped = obj["stt_dropped_chunks"] as? Int {
+                self.sttDroppedChunks = max(self.sttDroppedChunks, dropped)
+            }
+            self.appendLog("WARN[\(code)]: \(msg)")
+            self.updateUI()
+        case "info":
+            let code = (obj["code"] as? String) ?? ""
+            if code == "audio_resumed" {
+                self.silenceWarn = false
+                self.updateUI()
+            }
         case "live_partial":
             let spk = (obj["speaker"] as? String) ?? "SPEAKER"
             let txt = (obj["text"] as? String) ?? ""
@@ -1067,6 +1346,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let ovl = (obj["overlap"] as? Bool) == true ? L10n.overlapTag : ""
             self.currentPartialLine = ""
             self.finalizedLines.append("[\(formatMMSS(t0))] \(spk)\(angStr)\(ovl): \(txt)")
+            if self.finalizedLines.count > 200 {
+                self.finalizedLines.removeFirst(self.finalizedLines.count - 200)
+            }
             self.liveTurnsCount += 1
             self.refreshTranscriptView()
             self.updateUI()
@@ -1077,6 +1359,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self.updateUI()
             self.notify(title: L10n.notifyDiarizingTitle, body: L10n.notifyDiarizingBody)
         case "done":
+            self.receivedDoneEvent = true
+            let deferred = (obj["deferred_postprocess"] as? Bool) ?? false
+            if deferred {
+                self.pendingResumeCount += 1
+            }
             if let txt = obj["diarized_txt"] as? String, !txt.isEmpty {
                 self.latestTxtPath = txt
                 self.notify(title: L10n.notifyDoneTranscriptTitle, body: (txt as NSString).lastPathComponent)
@@ -1085,8 +1372,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             self.updateUI()
         case "error":
+            self.receivedErrorEvent = true
             let msg = (obj["message"] as? String) ?? L10n.unknownError
+            let code = (obj["code"] as? String) ?? ""
+            let saved = (obj["storage_saved"] as? Bool) ?? false
+            let retry = obj["retry_command"] as? String
+            self.lastErrorStorageSaved = saved
+            if code == "postprocess_failed" {
+                self.lastErrorBanner = L10n.bannerPostprocessFailed()
+                self.lastErrorDetail = retry != nil ? L10n.detailAudioSavedRetry(retry!) : msg
+            } else if saved {
+                self.lastErrorBanner = "⚠️ \(msg)"
+                self.lastErrorDetail = retry != nil ? L10n.detailAudioSavedRetry(retry!) : msg
+            } else {
+                self.lastErrorBanner = "⚠️ \(msg)"
+                self.lastErrorDetail = retry ?? L10n.detailUnexpectedStop(logPath: self.logPath)
+            }
+            self.appendLog("ERROR[\(code)]: \(msg)")
             self.notify(title: L10n.notifyErrorTitle, body: msg)
+            self.updateUI()
         default:
             break
         }
@@ -1094,6 +1398,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func stopRecording() {
         guard let proc = activeProcess, proc.isRunning else { return }
+        userRequestedStop = true
         kill(proc.processIdentifier, SIGINT)
     }
 
@@ -1157,7 +1462,111 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         NSWorkspace.shared.open(URL(fileURLWithPath: recordingsDir))
     }
 
-    @objc private func onRecheck() { checkHardwareAsync() }
+    @objc private func onRecheck() {
+        lastErrorBanner = nil
+        lastErrorDetail = nil
+        lastErrorStorageSaved = false
+        updateUI()
+        checkHardwareAsync()
+        scanAndMaybeResumePending(autoStart: false)
+    }
+
+    @objc private func onResumePending() {
+        guard state == .idle else { return }
+        runResumePendingProcess()
+    }
+
+    private func scanAndMaybeResumePending(autoStart: Bool) {
+        DispatchQueue.global(qos: .utility).async {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: self.cliBin)
+            proc.arguments = ["resume-pending", "--recordings-dir", self.recordingsDir, "--dry-run", "--json"]
+            proc.environment = self.mergedProcessEnvironment()
+            let pipe = Pipe()
+            proc.standardOutput = pipe
+            proc.standardError = FileHandle.nullDevice
+            do {
+                try proc.run()
+                let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                proc.waitUntilExit()
+                if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let count = obj["pending_count"] as? Int {
+                    DispatchQueue.main.async {
+                        self.pendingResumeCount = count
+                        self.updateUI()
+                        if count > 0 && autoStart && self.state == .idle {
+                            self.notify(title: L10n.notifyResumingTitle, body: L10n.notifyAutoResumingPending(count))
+                            self.runResumePendingProcess()
+                        }
+                    }
+                }
+            } catch {
+                self.appendLog("resume-pending scan error: \(error)")
+            }
+        }
+    }
+
+    private func runResumePendingProcess() {
+        guard state == .idle else { return }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: cliBin)
+        proc.arguments = ["resume-pending", "--recordings-dir", recordingsDir, "--json"]
+        proc.environment = mergedProcessEnvironment(unbuffered: true)
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+
+        state = .processing
+        beginSleepPrevention(reason: "MeetingContext resuming pending offline diarization")
+        activeProcess = proc
+        updateUI()
+
+        errPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty { handle.readabilityHandler = nil; return }
+            if let s = String(data: chunk, encoding: .utf8), !s.isEmpty { self?.appendLog(s) }
+        }
+
+        proc.terminationHandler = { [weak self] p in
+            let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.activeProcess = nil
+                self.state = .idle
+                self.endSleepPrevention()
+                self.refreshLatestTranscript()
+                if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    let completed = (obj["completed"] as? [[String: Any]]) ?? []
+                    let failed = (obj["failed"] as? [[String: Any]]) ?? []
+                    self.pendingResumeCount = failed.count
+                    if !completed.isEmpty && failed.isEmpty {
+                        self.lastErrorBanner = nil
+                        self.lastErrorDetail = nil
+                        self.notify(title: L10n.notifyResumeDoneTitle, body: "\(completed.count) session(s) finalized")
+                    } else if !failed.isEmpty {
+                        self.lastErrorStorageSaved = true
+                        self.lastErrorBanner = L10n.bannerPostprocessFailed()
+                        self.lastErrorDetail = "\(failed.count) session(s) still pending; audio safely stored."
+                    }
+                } else if p.terminationStatus != 0 {
+                    self.lastErrorStorageSaved = true
+                    self.lastErrorBanner = L10n.bannerPostprocessFailed()
+                }
+                self.updateUI()
+            }
+        }
+
+        do {
+            try proc.run()
+        } catch {
+            activeProcess = nil
+            state = .idle
+            endSleepPrevention()
+            appendLog("resume-pending run error: \(error)")
+            updateUI()
+        }
+    }
 
     @objc private func onToggleLoginItem() {
         let fm = FileManager.default
@@ -1212,9 +1621,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func appendLog(_ text: String) {
+        let fm = FileManager.default
+        if let attrs = try? fm.attributesOfItem(atPath: logPath),
+           let size = attrs[.size] as? NSNumber,
+           size.int64Value > 5 * 1024 * 1024 {
+            let rotated = logPath + ".1"
+            try? fm.removeItem(atPath: rotated)
+            try? fm.moveItem(atPath: logPath, toPath: rotated)
+        }
         let line = "[\(ISO8601DateFormatter().string(from: Date()))] \(text)\n"
         if let data = line.data(using: .utf8) {
-            if FileManager.default.fileExists(atPath: logPath),
+            if fm.fileExists(atPath: logPath),
                let fh = FileHandle(forWritingAtPath: logPath) {
                 fh.seekToEndOfFile()
                 fh.write(data)
