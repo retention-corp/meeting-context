@@ -33,6 +33,7 @@ from .storage import (
     build_retry_diarize_command,
     check_disk_space,
     probe_writable_dir,
+    reconcile_interrupted_recordings,
     sanitize_session_name,
 )
 from .xvf3800 import XVF3800Control, find_audio_input_device
@@ -183,6 +184,19 @@ def run_record(
         return 2
 
     try:
+        # The recorder lock now belongs to the new session. Reconcile only
+        # dead-PID manifests before starting another capture; never rewrite WAVs.
+        try:
+            recovered = reconcile_interrupted_recordings(
+                target_dir, active_lock_path=cfg.bus_dir / "recorder.lock",
+            )
+            if recovered:
+                print(f"[INFO] Reconciled {len(recovered)} interrupted recording(s).",
+                      file=sys.stderr, flush=True)
+        except Exception as exc:
+            # A damaged old manifest must not prevent the new recording.
+            print(f"[WARN] Previous recording repair failed: {exc}",
+                  file=sys.stderr, flush=True)
         disk_status = check_disk_space(
             target_dir,
             min_free_bytes=min_free_bytes,
@@ -898,6 +912,8 @@ def run_record(
                 ctrl.close()
             if stt_bridge is not None:
                 stt_bridge.stop(drain_timeout_sec=6.0)
+            if embedder is not None:
+                embedder.close()
 
         wav_dur = writer.total_frames / sr
         final_storage_status = "partial_error" if stop_reason == "storage_error" else "saved"

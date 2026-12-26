@@ -63,6 +63,69 @@ from meeting_context.storage import (
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
+def _fake_embed_worker(conn):
+    """One healthy answer, then a sudden native-worker exit."""
+    import os
+    conn.send(("ready", None))
+    conn.recv()
+    conn.send(("embedding", np.ones(192, dtype=np.float32)))
+    conn.recv()
+    os._exit(11)
+
+
+def test_live_embedder_worker_crash_degrades_without_killing_recorder():
+    from meeting_context.live_tagger import SenkoCoreMLEmbedder
+    embedder = SenkoCoreMLEmbedder(lazy=True, worker_target=_fake_embed_worker)
+    try:
+        assert embedder.warmup()
+        clip = np.ones(16000, dtype=np.float32)
+        assert embedder.embed(clip).shape == (192,)
+        assert embedder.embed(clip) is None
+        assert embedder.embed(clip) is None
+        assert not embedder.is_ready
+    finally:
+        embedder.close()
+
+
+def _hung_embed_worker(conn):
+    conn.send(("ready", None))
+    conn.recv()
+    time.sleep(10)
+
+
+def test_live_embedder_worker_timeout_degrades_without_stalling_recorder():
+    from meeting_context.live_tagger import SenkoCoreMLEmbedder
+    embedder = SenkoCoreMLEmbedder(lazy=True, worker_target=_hung_embed_worker,
+                                 request_timeout_sec=0.1)
+    try:
+        assert embedder.warmup()
+        started = time.monotonic()
+        assert embedder.embed(np.ones(16000, dtype=np.float32)) is None
+        assert time.monotonic() - started < 2.0
+        assert not embedder.is_ready
+    finally:
+        embedder.close()
+
+
+def _hung_before_receiving_embed_worker(conn):
+    conn.send(("ready", None))
+    time.sleep(10)
+
+
+def test_live_embedder_timeout_includes_blocked_large_pcm_send():
+    from meeting_context.live_tagger import SenkoCoreMLEmbedder
+    embedder = SenkoCoreMLEmbedder(lazy=True, worker_target=_hung_before_receiving_embed_worker,
+                                 request_timeout_sec=0.1)
+    try:
+        assert embedder.warmup()
+        started = time.monotonic()
+        assert embedder.embed(np.ones(16000 * 30, dtype=np.float32)) is None
+        assert time.monotonic() - started < 2.0
+        assert not embedder.is_ready
+    finally:
+        embedder.close()
+
+
 def test_circular_wraparound():
     mean_deg, r = circular_stats_deg([355.0, 358.0, 2.0, 5.0])
     assert mean_deg is not None
@@ -928,6 +991,44 @@ def _make_fake_input_stream(chunks: list[bytes], *, delay_sec: float = 0.02, sta
                 self._thread.join(timeout=1.0)
 
     return FakeStream
+
+
+def test_start_recording_repairs_prior_crash_without_touching_live_session(tmp_path):
+    import os
+
+    rec_dir = tmp_path / "rec"
+    rec_dir.mkdir()
+    cfg = AppConfig(
+        bus_dir=tmp_path / "bus", recordings_dir=rec_dir,
+        hub_url=None, hub_token=None, crispasr_bin=None, crispasr_model=None,
+        crispasr_backend="cohere_v2", language="ko", whisper_cli=None,
+        whisper_model=None, freshness_sec=60, stt_cmd=None,
+    )
+    pcm = _make_distinct_6ch_pcm(1600)
+    for stem, pid in (("old_crash", 999999), ("other_live", os.getpid())):
+        wav = rec_dir / (stem + ".part001.wav")
+        with wave.open(str(wav), "wb") as wf:
+            wf.setnchannels(6)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            wf.writeframes(pcm)
+        (rec_dir / (stem + ".meta.json")).write_text(json.dumps({
+            "session_id": stem, "recorder_pid": pid, "sample_rate": 16000,
+            "storage_status": "recording", "diarization_status": "pending",
+            "wav": str(wav), "segments": [],
+        }))
+    old_wav = (rec_dir / "old_crash.part001.wav").read_bytes()
+    assert run_record(
+        name="new_session", duration=0.12, live_stt=False, live_embedder=False,
+        cfg=cfg, status_json=True,
+        find_device_fn=lambda *_a, **_k: (0, {"name": "MockMic", "max_input_channels": 6, "default_samplerate": 16000}, False),
+        input_stream_factory=_make_fake_input_stream([pcm] * 3, delay_sec=0.04),
+    ) == 0
+    old = json.loads((rec_dir / "old_crash.meta.json").read_text())
+    assert old["storage_status"] == "recovered_after_crash"
+    assert old["total_frames"] == 1600
+    assert (rec_dir / "old_crash.part001.wav").read_bytes() == old_wav
+    assert json.loads((rec_dir / "other_live.meta.json").read_text())["storage_status"] == "recording"
 
 
 def test_recorder_rotation_and_failure_modes(tmp_path, capsys):
