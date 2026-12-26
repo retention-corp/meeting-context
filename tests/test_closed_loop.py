@@ -193,3 +193,45 @@ def test_subprocess_skips_bad_events_and_delivers_later_final():
     assert [(ev.kind, ev.text, ev.t0, ev.t1) for ev in received] == [
         ("final", "Still listening.", 1.0, 2.0)
     ]
+
+
+def test_reconcile_skips_corrupt_owner_and_preserves_pcm(tmp_path):
+    from meeting_context.storage import find_pending_diarizations
+
+    assert recovery(tmp_path) == dict(recovered=True, recovered_frames=16000, bad_unchanged=True,
+                                      pcm_exact=True, mono_exact=True)
+    assert reconcile_interrupted_recordings(tmp_path, pid_alive_fn=lambda pid: False) == []
+    assert [r["session_id"] for r in find_pending_diarizations(tmp_path)] == ["z"]
+
+
+def test_bad_metadata_cannot_claim_or_block_another_session(tmp_path):
+    from meeting_context.storage import find_pending_diarizations
+
+    recording = dict(storage_status="recording", recorder_pid=42, sample_rate=16000)
+    running = dict(storage_status="saved", total_frames=5, diarization_status="running",
+                   diarization_pid=42)
+    broken = [
+        dict(recording, recorder_pid=42.4), dict(recording, sample_rate="invalid"),
+        dict(recording, recorder_pid=None), dict(recording, recorder_pid=True),
+        dict(recording, recorder_pid=77), dict(recording, session_id="*"),
+        dict(running, total_frames=[]), dict(running, wav_duration_sec="NaN"),
+        dict(running, segment_count="oops"), dict(running, diarization_pid="invalid"),
+        dict(running, diarization_pid=77),
+    ]
+    originals = {}
+    for i, row in enumerate(broken):
+        path = tmp_path / f"bad{i}.meta.json"
+        path.write_text(json.dumps(row))
+        originals[path] = path.read_bytes()
+    (tmp_path / "valid.meta.json").write_text(json.dumps(running))
+    (tmp_path / "legacy.meta.json").write_text(json.dumps(recording))
+    with SegmentedWavWriter(tmp_path, "legacy", channels=6, sample_rate=16000) as writer:
+        writer.write_frames(bytes(120))
+
+    def alive(pid):
+        return pid == 77
+
+    repaired = reconcile_interrupted_recordings(tmp_path, pid_alive_fn=alive)
+    assert [r["session_id"] for r in repaired] == ["legacy"]
+    assert [r["session_id"] for r in find_pending_diarizations(tmp_path, pid_alive_fn=alive)] == ["valid"]
+    assert all(path.read_bytes() == original for path, original in originals.items())

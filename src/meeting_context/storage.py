@@ -1,8 +1,10 @@
 """Crash-safe segmented WAV storage, session manifests, process locking, disk guards, and 4 GiB+ recovery."""
 from __future__ import annotations
 
+import glob
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -902,6 +904,15 @@ def list_sessions(recordings_dir: Path) -> list[dict[str, Any]]:
     return sessions
 
 
+def _manifest_uint(value: Any) -> int:
+    """Read integer fields without truncating fractional PIDs or accepting booleans."""
+    if type(value) is int and value >= 0:
+        return value
+    if isinstance(value, str) and value.isdecimal():
+        return int(value)
+    raise ValueError("Invalid unsigned manifest field")
+
+
 def reconcile_interrupted_recordings(
     recordings_dir: Path,
     *,
@@ -936,12 +947,19 @@ def reconcile_interrupted_recordings(
         stem = str(data.get("session_id") or session_stem_from_path(meta_path))
         if active_session_id and stem == active_session_id:
             continue
-        rec_pid = int(data.get("recorder_pid") or 0)
-        if rec_pid > 0 and is_alive(rec_pid):
+        # Corrupt ownership metadata must neither authorize a repair nor
+        # prevent another session in this directory from being recovered.
+        try:
+            rec_pid = _manifest_uint(data.get("recorder_pid"))
+            sr = _manifest_uint(data.get("sample_rate", 16000))
+            if not rec_pid or not sr or is_alive(rec_pid):
+                continue
+        except (ValueError, OverflowError):
             continue
 
-        sr = int(data.get("sample_rate") or 16000)
-        part_paths = sorted(rec_dir.glob(f"{stem}.part*.wav"))
+        if stem != session_stem_from_path(meta_path):
+            continue
+        part_paths = sorted(rec_dir.glob(f"{glob.escape(stem)}.part*.wav"))
         if not part_paths and data.get("wav"):
             p0 = Path(str(data["wav"]))
             if p0.exists():
@@ -996,7 +1014,7 @@ def reconcile_interrupted_recordings(
             data["storage_status"] = "recovered_after_crash"
             data["stop_reason"] = "unexpected_crash_reconciled"
             data["error"] = "Recovered valid WAV segments after an unclean shutdown."
-            if data.get("diarization_status") in (None, "skipped", "running"):
+            if data.get("diarization_status") in ("skipped", "running"):
                 data["diarization_status"] = "pending"
             data["retry_command"] = build_retry_diarize_command(
                 meta_path,
@@ -1041,7 +1059,14 @@ def find_pending_diarizations(
         st = str(data.get("storage_status") or "saved")
         if st not in ("saved", "recovered", "recovered_after_crash"):
             continue
-        if int(data.get("total_frames") or 0) <= 0 and float(data.get("wav_duration_sec") or 0.0) <= 0.0:
+        try:
+            frames = _manifest_uint(data.get("total_frames", 0))
+            duration = float(data.get("wav_duration_sec", 0.0))
+            if not math.isfinite(duration) or duration < 0 or not (frames or duration):
+                continue
+            count = data.get("segment_count")
+            segment_count = _manifest_uint(count) if count is not None else len(data.get("segments") or [])
+        except (TypeError, ValueError, OverflowError):
             continue
 
         raw_diar_status = data.get("diarization_status")
@@ -1052,8 +1077,11 @@ def find_pending_diarizations(
         if diar_status in ("completed", "skipped"):
             continue
         if diar_status == "running":
-            dpid = int(data.get("diarization_pid") or 0)
-            if dpid > 0 and is_alive(dpid):
+            try:
+                dpid = _manifest_uint(data.get("diarization_pid"))
+                if not dpid or is_alive(dpid):
+                    continue
+            except (ValueError, OverflowError):
                 continue
             reason = "interrupted"
         else:
@@ -1065,8 +1093,8 @@ def find_pending_diarizations(
                 "manifest_path": str(meta_path),
                 "storage_status": st,
                 "diarization_status": reason,
-                "segment_count": int(data.get("segment_count") or len(data.get("segments") or [])),
-                "wav_duration_sec": float(data.get("wav_duration_sec") or 0.0),
+                "segment_count": segment_count,
+                "wav_duration_sec": duration,
                 "language": str(data.get("language") or "auto"),
                 "doa_jsonl": data.get("doa_jsonl"),
                 "retry_command": data.get("retry_command")
