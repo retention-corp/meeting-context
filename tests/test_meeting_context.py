@@ -208,7 +208,7 @@ def test_live_tagger_fixed_speaker_cap_and_checkin_name():
     v2 = rng.normal(size=192).astype(np.float32); v2 /= np.linalg.norm(v2)
     v3 = rng.normal(size=192).astype(np.float32); v3 /= np.linalg.norm(v3)
 
-    tagger = LiveSpeakerTagger(max_speakers=2)
+    tagger = LiveSpeakerTagger(max_speakers=2, enable_checkin_names=True)
     r1 = tagger.tag_utterance(1.0, 3.0, "안녕하세요 저는 김철수입니다.", embedding=v1)
     r2 = tagger.tag_utterance(4.0, 6.0, "반갑습니다 이영희입니다.", embedding=v2)
     r3 = tagger.tag_utterance(7.0, 9.0, "세번째 목소리지만 2명 고정 모드", embedding=v3)
@@ -216,7 +216,7 @@ def test_live_tagger_fixed_speaker_cap_and_checkin_name():
     assert r1["speaker"] == "김철수"
     assert r2["speaker"] == "이영희"
     assert len(tagger.speakers_meta()) == 2
-    assert r3["speaker_id"] in ("SPEAKER_01", "SPEAKER_02")
+    assert r3["speaker_id"] == "UNKNOWN" and r3["mode"] == "unknown_speaker_cap"
     assert detect_checkin_name("저는 오늘 회의 진행합니다") is None
 
 
@@ -539,7 +539,7 @@ def test_external_stt_cmd_adapter_streams_pcm_into_tagger_and_bus(tmp_path):
 
     reading = read_live_meeting(bus_dir, last_minutes=0)
     assert len(reading["turns"]) == 2
-    assert reading["turns"][0]["speaker"] == "Alice"
+    assert reading["turns"][0]["speaker"] == "SPEAKER_01"
     assert reading["turns"][0]["text"] == "Hi, I'm Alice."
     assert reading["turns"][1]["speaker_id"] == "SPEAKER_02"
     assert reading["turns"][1]["text"] == "Let us review the Q4 budget."

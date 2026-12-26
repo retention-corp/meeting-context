@@ -485,10 +485,6 @@ class SpeakerCluster:
         self.turns += 1
         self.speaking_sec += max(0.0, dur)
 
-    def record_overlap_turn(self, dur: float) -> None:
-        self.turns += 1
-        self.speaking_sec += max(0.0, dur)
-
     def to_meta(self) -> dict[str, Any]:
         return {
             "label": self.display_name,
@@ -516,7 +512,7 @@ class LiveSpeakerTagger:
         motion_r_threshold: float = 0.65,
         acoustic_new_spk_thr: float = 0.56,
         doa_new_spk_deg: float = 34.0,
-        enable_checkin_names: bool = True,
+        enable_checkin_names: bool = False,
         checkin_window_sec: float = 120.0,
         max_doa_frames: int = 15000,
     ):
@@ -559,13 +555,10 @@ class LiveSpeakerTagger:
     def _should_spawn_new_speaker(
         self,
         *,
-        can_spawn: bool,
         best_cos: float | None,
         best_ang: float | None,
         dur: float,
     ) -> bool:
-        if not can_spawn:
-            return False
         if best_cos is not None and best_ang is not None:
             if best_cos < self.acoustic_new_spk_thr and best_ang >= 20.0 and dur >= 1.0:
                 return True
@@ -578,7 +571,7 @@ class LiveSpeakerTagger:
 
     def rename_speaker(self, speaker_id: str, new_name: str) -> bool:
         new_name = new_name.strip()
-        if not new_name:
+        if not new_name or "UNKNOWN" in (speaker_id, new_name):
             return False
         with self._lock:
             for c in self._clusters:
@@ -593,13 +586,14 @@ class LiveSpeakerTagger:
 
     def tag_partial_doa(self, t0: float, t1: float) -> dict[str, Any]:
         """Fast 0ms speaker hint for live partial captions using DoA seat matching."""
-        angle_deg, _r, overlap = self._doa_summary(t0, t1)
+        angle_deg, doa_r, overlap = self._doa_summary(t0, t1)
         with self._lock:
-            if angle_deg is not None and self._clusters and self._is_stationary_doa_active():
+            if (angle_deg is not None and not overlap and doa_r >= self.motion_r_threshold
+                    and self._clusters and self._is_stationary_doa_active()):
                 angled = [c for c in self._clusters if c.seat_deg is not None]
                 if angled:
                     best = min(angled, key=lambda c: circular_distance_deg(angle_deg, c.seat_deg))
-                    if circular_distance_deg(angle_deg, best.seat_deg) <= self.doa_new_spk_deg:
+                    if circular_distance_deg(angle_deg, best.seat_deg) < self.doa_new_spk_deg:
                         return {
                             "speaker_id": best.speaker_id,
                             "speaker": best.display_name,
@@ -607,8 +601,8 @@ class LiveSpeakerTagger:
                             "overlap": overlap,
                         }
             return {
-                "speaker_id": self._clusters[-1].speaker_id if self._clusters else "SPEAKER_01",
-                "speaker": self._clusters[-1].display_name if self._clusters else "SPEAKER_01",
+                "speaker_id": "UNKNOWN",
+                "speaker": "UNKNOWN",
                 "angle_deg": round(angle_deg, 1) if angle_deg is not None else None,
                 "overlap": overlap,
             }
@@ -625,6 +619,20 @@ class LiveSpeakerTagger:
         dur = max(0.05, float(t1) - float(t0))
         angle_deg, doa_r, overlap = self._doa_summary(t0, t1)
 
+        def unknown(reason: str) -> dict[str, Any]:
+            return {
+                "speaker_id": "UNKNOWN", "speaker": "UNKNOWN", "renamed_to": None,
+                "angle_deg": round(angle_deg, 1) if angle_deg is not None else None,
+                "doa_r": round(doa_r, 3) if angle_deg is not None else None,
+                "overlap": overlap, "confidence": 0.0, "mode": reason,
+            }
+
+        # A mixed clip cannot safely establish or update a single voiceprint.
+        if overlap:
+            return unknown("unknown_overlap")
+        if not math.isfinite(doa_r) or doa_r < self.motion_r_threshold:
+            angle_deg = None
+
         emb = embedding
         if emb is None and self.embed_fn is not None and self.audio_buffer is not None and dur >= 0.60:
             clip = self.audio_buffer.slice_seconds(t0, t1)
@@ -632,22 +640,17 @@ class LiveSpeakerTagger:
                 emb = self.embed_fn(clip)
         if emb is not None:
             norm = float(np.linalg.norm(emb))
-            emb = (emb / norm) if norm > 1e-8 else None
+            emb = (emb / norm) if math.isfinite(norm) and norm > 1e-8 else None
 
         with self._lock:
             stationary = self._is_stationary_doa_active()
+            if emb is None and (angle_deg is None or not stationary):
+                return unknown("unknown_no_evidence")
             can_spawn = self.max_speakers == 0 or len(self._clusters) < self.max_speakers
-            chosen: SpeakerCluster | None = None
-            confidence = 0.5
-            mode = "fallback"
 
-            if self.max_speakers == 1 and self._clusters:
-                chosen = self._clusters[0]
-                confidence = 1.0
-                mode = "single_speaker"
-            elif not self._clusters:
+            if not self._clusters:
                 chosen = self._spawn_cluster()
-                confidence = 0.85 if (emb is not None or angle_deg is not None) else 0.5
+                confidence = 0.85
                 mode = "first_speaker"
             else:
                 scored: list[tuple[float, float | None, float | None, SpeakerCluster]] = []
@@ -673,33 +676,35 @@ class LiveSpeakerTagger:
                 scored.sort(key=lambda x: x[0], reverse=True)
                 best_fused, best_cos, best_ang, best_c = scored[0]
 
+                if best_cos is None and best_ang is None:
+                    return unknown("unknown_no_comparable_signal")
                 if self._should_spawn_new_speaker(
-                    can_spawn=can_spawn,
                     best_cos=best_cos,
                     best_ang=best_ang,
                     dur=dur,
                 ):
+                    if not can_spawn:
+                        return unknown("unknown_speaker_cap")
                     chosen = self._spawn_cluster()
                     confidence = 0.78
                     mode = "new_speaker_hybrid" if (best_cos is not None and best_ang is not None) else (
                         "new_speaker_acoustic" if best_cos is not None else "new_speaker_doa"
                     )
                 else:
+                    if best_cos is None and best_ang is not None and best_ang >= self.doa_new_spk_deg:
+                        return unknown("unknown_distant_seat")
+                    if best_cos is not None and best_cos < self.acoustic_new_spk_thr:
+                        return unknown("unknown_weak_voice")
                     chosen = best_c
                     confidence = max(0.0, min(1.0, best_fused))
                     if best_cos is not None and best_ang is not None:
                         mode = "short_doa_rescue" if dur < 1.5 else "hybrid_doa_campp"
                     elif best_cos is not None:
                         mode = "acoustic_campp"
-                    elif best_ang is not None:
-                        mode = "doa_only"
                     else:
-                        mode = "last_speaker_fallback"
+                        mode = "doa_only"
 
-            if not overlap or chosen.turns == 0:
-                chosen.update(emb, angle_deg if (stationary or chosen.turns == 0) else None, dur)
-            else:
-                chosen.record_overlap_turn(dur)
+            chosen.update(emb, angle_deg if (stationary or chosen.turns == 0) else None, dur)
 
             renamed_to = None
             if (

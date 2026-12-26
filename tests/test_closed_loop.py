@@ -133,3 +133,32 @@ def benchmark():
 
 if __name__ == "__main__":
     benchmark()
+
+
+def test_live_identity_requires_evidence_and_confirmation(tmp_path):
+    result = attribution(tmp_path)
+    assert result == dict(turns=7, correct_clear=3, false_finals=0, false_partials=0,
+                          unconfirmed_labels=0, max_angle_error=0, cluster_updates=3, notice=True)
+    assert not rename_live_speaker(tmp_path, "UNKNOWN", "Guest")
+    assert rename_live_speaker(tmp_path, "SPEAKER_01", "Guest")
+    turns = read_live_meeting(tmp_path)["turns"]
+    assert [t["speaker"] for t in turns] == ["Guest", "SPEAKER_02", "Guest"] + ["UNKNOWN"] * 4
+    assert all(t["confidence"] == 0 and t["mode"].startswith("unknown_") for t in turns[3:])
+
+
+def test_missing_initial_signal_does_not_seed_a_cluster():
+    tagger = LiveSpeakerTagger(max_speakers=1)
+    assert tagger.tag_utterance(0, 1, "I'm Alice.")["speaker"] == "UNKNOWN"
+    assert not tagger.speakers_meta()
+    assert tagger.tag_utterance(2, 3, "Yes", embedding=np.ones(192))["speaker"] == "SPEAKER_01"
+    assert tagger.tag_utterance(4, 5, "Yes")["speaker"] == "UNKNOWN"
+
+
+def test_conflicting_voice_does_not_overwrite_a_seat():
+    tagger = LiveSpeakerTagger()
+    a, b = np.eye(2, 192, dtype=np.float32)
+    for start in (0, 2):
+        tagger.add_doa_frame(dict(t_sec=start, doa_deg=45, speech=True))
+    assert tagger.tag_utterance(0, 1, "Start", embedding=a)["speaker"] == "SPEAKER_01"
+    assert tagger.tag_utterance(2, 3, "New voice", embedding=b)["speaker"] == "UNKNOWN"
+    assert tagger.speakers_meta()["SPEAKER_01"]["turns"] == 1
