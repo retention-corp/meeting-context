@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import queue
 import shlex
 import subprocess
@@ -214,7 +215,7 @@ class SubprocessSTTBridge:
                 continue
             try:
                 obj = json.loads(line)
-            except json.JSONDecodeError:
+            except (ValueError, RecursionError):
                 continue
             ev = parse_stt_event(obj)
             if ev is None:
@@ -311,28 +312,47 @@ def create_stt_bridge(
 
 
 def parse_stt_event(obj: dict[str, Any]) -> LiveTranscriptEvent | None:
-    """Normalize a streaming STT JSONL object into a typed LiveTranscriptEvent."""
+    """Reject malformed rows individually, keeping the adapter reader alive."""
+    if not isinstance(obj, dict):
+        return None
+    try:
+        return _parse_event(obj)
+    except (TypeError, ValueError, OverflowError):
+        # Keep callback errors outside this boundary.
+        return None
+
+
+def _seconds(raw: Any) -> float:
+    value = float(raw)
+    if isinstance(raw, bool) or not math.isfinite(value) or value < 0:
+        raise ValueError("Invalid STT time")
+    return value
+
+
+def _parse_event(obj: dict[str, Any]) -> LiveTranscriptEvent | None:
     kind = str(obj.get("type", "")).strip().lower()
     if kind in ("partial", "final"):
-        text = str(obj.get("text", "")).strip()
-        if not text:
+        text = obj.get("text")
+        if not isinstance(text, str) or not text.strip():
             return None
-        t0 = float(obj.get("t0", obj.get("start", 0.0)))
-        t1 = float(obj.get("t1", obj.get("end", t0)))
+        t0 = _seconds(obj.get("t0", obj.get("start", 0.0)))
+        t1 = _seconds(obj.get("t1", obj.get("end", t0)))
+        if t1 < t0:
+            return None
         uid = obj.get("utterance_id")
         return LiveTranscriptEvent(
             kind=kind,
             utterance_id=int(uid) if uid is not None else None,
             t0=t0,
-            t1=max(t0, t1),
-            text=text,
+            t1=t1,
+            text=text.strip(),
             raw=obj,
         )
     if kind == "silence":
-        t = float(obj.get("t", obj.get("t0", 0.0)))
+        t = _seconds(obj.get("t", obj.get("t0", 0.0)))
         return LiveTranscriptEvent(kind="silence", utterance_id=None, t0=t, t1=t, text="", raw=obj)
     if kind == "error":
         text = str(obj.get("text") or obj.get("message") or "").strip()
-        t = float(obj.get("t", obj.get("t0", 0.0)))
+        t = _seconds(obj.get("t", obj.get("t0", 0.0)))
         return LiveTranscriptEvent(kind="error", utterance_id=None, t0=t, t1=t, text=text, raw=obj)
     return None

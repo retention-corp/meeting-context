@@ -162,3 +162,34 @@ def test_conflicting_voice_does_not_overwrite_a_seat():
     assert tagger.tag_utterance(0, 1, "Start", embedding=a)["speaker"] == "SPEAKER_01"
     assert tagger.tag_utterance(2, 3, "New voice", embedding=b)["speaker"] == "UNKNOWN"
     assert tagger.speakers_meta()["SPEAKER_01"]["turns"] == 1
+
+
+def test_bad_adapter_row_does_not_end_captions():
+    assert stream() == ["Before", "After"]
+
+
+def test_subprocess_skips_bad_events_and_delivers_later_final():
+    import sys
+
+    bad = [
+        {"type": "final", "text": "bad", "t0": None},
+        {"type": "final", "text": "bad", "t1": "nan"},
+        {"type": "partial", "text": "bad", "t0": 2, "t1": 1},
+        {"type": "final", "text": "bad", "utterance_id": {}},
+        {"type": "final", "text": None},
+        {"type": "silence", "t": "inf"},
+        {"type": "error", "t": -1},
+    ]
+    after = {"type": "final", "text": "  Still listening. ", "start": "1", "end": "2"}
+    payload = "\n".join(json.dumps(row) for row in [*bad, after])
+    received = []
+    bridge = SubprocessSTTBridge(
+        command=[sys.executable, "-c", f"import sys; sys.stdin.buffer.read(); print({payload!r})"],
+        on_event=received.append,
+    )
+    bridge.start()
+    bridge.feed_s16le(bytes(3200))
+    assert bridge.stop() == 0
+    assert [(ev.kind, ev.text, ev.t0, ev.t1) for ev in received] == [
+        ("final", "Still listening.", 1.0, 2.0)
+    ]
