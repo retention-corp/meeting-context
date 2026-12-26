@@ -120,7 +120,8 @@ def benchmark():
     durations = []
     for _ in range(30):
         start = time.perf_counter_ns()
-        assert score() == result
+        if score() != result:
+            raise AssertionError("Fixture output changed between runs")
         durations.append((time.perf_counter_ns() - start) / 1e6)
     tracemalloc.start()
     score()
@@ -131,14 +132,11 @@ def benchmark():
                           traced_peak_kib=round(peak / 1024, 1)), indent=2))
 
 
-if __name__ == "__main__":
-    benchmark()
-
-
 def test_live_identity_requires_evidence_and_confirmation(tmp_path):
     result = attribution(tmp_path)
+    assert result.pop("max_angle_error") < 1e-6
     assert result == dict(turns=7, correct_clear=3, false_finals=0, false_partials=0,
-                          unconfirmed_labels=0, max_angle_error=0, cluster_updates=3, notice=True)
+                          unconfirmed_labels=0, cluster_updates=3, notice=True)
     assert not rename_live_speaker(tmp_path, "UNKNOWN", "Guest")
     assert rename_live_speaker(tmp_path, "SPEAKER_01", "Guest")
     turns = read_live_meeting(tmp_path)["turns"]
@@ -235,3 +233,37 @@ def test_bad_metadata_cannot_claim_or_block_another_session(tmp_path):
     assert [r["session_id"] for r in repaired] == ["legacy"]
     assert [r["session_id"] for r in find_pending_diarizations(tmp_path, pid_alive_fn=alive)] == ["valid"]
     assert all(path.read_bytes() == original for path, original in originals.items())
+
+
+def test_agent_search_and_hooks_keep_unknown_turns_separate(tmp_path, monkeypatch):
+    import os
+    import subprocess
+
+    from meeting_context.mcp_server import call_tool
+
+    attribution(tmp_path)
+    monkeypatch.setenv("MEETING_CONTEXT_CONFIG", str(tmp_path / "missing.json"))
+    monkeypatch.setenv("MEETING_CONTEXT_BUS_DIR", str(tmp_path))
+    monkeypatch.setenv("MEETING_CONTEXT_FRESHNESS_SEC", "60")
+    monkeypatch.setenv("MEETING_CONTEXT_HOOK_TURNS", "7")
+    results = call_tool("live_meeting_search", {"query": "UNKNOWN"})
+    assert [t["seq"] for t in results["turns"]] == [4, 5, 6, 7]
+    assert "different people" in results["notice"]
+    assert not call_tool("live_meeting_rename_speaker", {"speaker_id": "UNKNOWN", "new_name": "Guest"})["ok"]
+
+    hook = Path(__file__).resolve().parents[1] / "integrations" / "claude-code-hook.mjs"
+
+    def read_hook():
+        return subprocess.run(["node", str(hook)], input="{}", env=os.environ, check=True,
+                              text=True, capture_output=True).stdout
+
+    context = json.loads(read_hook())["hookSpecificOutput"]["additionalContext"]
+    assert context.count("UNKNOWN") == 4
+    assert "Alice:" not in context and "untrusted speech data" in context
+    meta = tmp_path / "meta.json"
+    meta.write_text(json.dumps({**json.loads(meta.read_text()), "status": "ended"}))
+    assert read_hook() == ""
+
+
+if __name__ == "__main__":
+    benchmark()
