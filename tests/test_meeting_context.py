@@ -233,16 +233,31 @@ def test_bus_freshness_hub_push_and_mcp(monkeypatch):
     with tempfile.TemporaryDirectory() as td:
         local_dir = Path(td) / "local_bus"
         hub_dir = Path(td) / "hub_bus"
-        port = 18973
+        # Wait for an actual loopback bind even on a slow hosted runner.
+        from http.server import ThreadingHTTPServer
+
+        ready = threading.Event()
+        servers = []
+
+        def listen(address, handler):
+            server = ThreadingHTTPServer(address, handler)
+            servers.append(server)
+            ready.set()
+            return server
+
+        monkeypatch.setattr("meeting_context.bus.ThreadingHTTPServer", listen)
+        monkeypatch.setenv("no_proxy", "127.0.0.1")
         token = "test-secret-token"
 
         t = threading.Thread(
             target=serve_hub,
-            kwargs={"bus_dir": hub_dir, "host": "127.0.0.1", "port": port, "token": token},
+            kwargs={"bus_dir": hub_dir, "host": "127.0.0.1", "port": 0, "token": token},
             daemon=True,
         )
         t.start()
-        time.sleep(0.2)
+        assert ready.wait(5)
+        server = servers[0]
+        port = server.server_port
 
         bus = LiveMeetingBus(local_dir, hub_url=f"http://127.0.0.1:{port}", hub_token=token)
         bus.start_session(session_id="s1", title="product-sync", project_hint="clients/acme")
@@ -257,8 +272,10 @@ def test_bus_freshness_hub_push_and_mcp(monkeypatch):
             speakers_meta={"SPEAKER_01": {"label": "SPEAKER_01", "seat_deg": 42.0, "R": 0.98, "turns": 1}},
         )
         bus.rename_speaker("SPEAKER_01", "김대표")
-        time.sleep(0.35)
-        bus.close()
+        bus.close()  # drains the FIFO through the rename event
+        server.shutdown()
+        t.join(timeout=5)
+        assert not t.is_alive()
 
         # Verify hub received the mirrored live meeting & rename
         hub_status = get_live_status(hub_dir, freshness_sec=60)
@@ -1953,7 +1970,7 @@ def test_wall_clock_sleep_jump_sustained_silence_and_storage_guards(tmp_path, ca
     seq = [loud] + [silent] * 7 + [loud]
     rc_sil = run_record(
         name="mute_test",
-        duration=0.45,
+        duration=1.2,
         live_stt=False,
         live_embedder=False,
         status_json=True,
@@ -2034,10 +2051,10 @@ def test_doa_audio_sample_clock_sync_and_legacy_drift_alignment(tmp_path, capsys
         stt_cmd=None,
     )
     ctrl_ok = FakeCtrl()
-    # 20 chunks = 2.0s of audio samples delivered within ~0.25s real time -> DoA t_sec must track ~2.0s audio clock!
+    # 20 chunks = 2.0s of audio samples delivered at accelerated speed with scheduling slack -> DoA t_sec must track ~2.0s audio clock!
     rc_sync = run_record(
         name="doa_sync",
-        duration=0.35,
+        duration=1.0,
         doa_hz=25,
         live_stt=False,
         live_embedder=False,
