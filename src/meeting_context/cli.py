@@ -379,6 +379,8 @@ def cmd_replay(args: argparse.Namespace) -> int:
             time.sleep(REPLAY_CHUNK_MS / 1000.0)
     ff.wait()
     bridge.stop(drain_timeout_sec=15.0)
+    if embedder is not None:
+        embedder.close()
     if not args.keep_live:
         bus.set_status("ended")
     bus.close()

@@ -1,0 +1,45 @@
+name: Recorder regression tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  synthetic-regression:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install project test dependencies
+        run: python -m pip install -e '.[dev]'
+      - name: Install FFmpeg if missing
+        shell: bash
+        run: |
+          if ! command -v ffmpeg >/dev/null; then
+            if [[ "$RUNNER_OS" == "macOS" ]]; then
+              brew install ffmpeg
+            else
+              sudo apt-get update && sudo apt-get install -y ffmpeg
+            fi
+          fi
+      - name: Run synthetic tests without microphones or models
+        run: python -m pytest -q
+      - name: Compile macOS app in temporary directory
+        if: runner.os == 'macOS'
+        shell: bash
+        run: APP_OUT_DIR="$(mktemp -d)" bash apps/macos/build_app.sh

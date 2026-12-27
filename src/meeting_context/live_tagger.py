@@ -10,7 +10,10 @@ Supports:
 from __future__ import annotations
 
 import math
+import multiprocessing as mp
+import queue
 import re
+import sys
 import threading
 from collections import deque
 from dataclasses import dataclass
@@ -217,7 +220,7 @@ def _build_embedding_windows(dur: float) -> list[tuple[float, float]]:
     return subsegs
 
 
-class SenkoCoreMLEmbedder:
+class _InProcessSenkoCoreMLEmbedder:
     """In-memory 192-d CAM++ speaker embedder backed by Senko CoreML (~10–20ms per clip on Apple Silicon)."""
 
     def __init__(self, lazy: bool = True):
@@ -272,6 +275,171 @@ class SenkoCoreMLEmbedder:
         return vec / norm
 
 
+def _senko_embed_worker(conn) -> None:
+    """Keep Senko's ctypes/CoreML/compiled runtime outside the recorder process."""
+    import os
+
+    # Structured recorder stdout belongs to the parent only.
+    os.dup2(2, 1)
+    try:
+        local = _InProcessSenkoCoreMLEmbedder(lazy=True)
+        if not local.warmup():
+            conn.send(("error", "Senko warmup failed"))
+            return
+        conn.send(("ready", None))
+        while True:
+            request = conn.recv()
+            if request is None:
+                return
+            clip, sample_rate = request
+            conn.send(("embedding", local.embed(clip, sample_rate)))
+    except EOFError:
+        return
+    except Exception as exc:
+        try:
+            conn.send(("error", str(exc)))
+        except (BrokenPipeError, OSError):
+            pass
+    finally:
+        conn.close()
+
+
+class SenkoCoreMLEmbedder:
+    """Persistent spawn-isolated speaker embedding; a worker failure falls back to DoA.
+
+    Native crashes cannot be caught by Python try/except in the recorder. A child
+    crash or timeout therefore disables voiceprints for the rest of the session
+    while WAV writing, DoA and STT continue independently.
+    """
+
+    def __init__(self, lazy: bool = True, *, worker_target=None,
+                 warmup_timeout_sec: float = 20.0, request_timeout_sec: float = 2.0):
+        self._target = worker_target or _senko_embed_worker
+        self._warmup_timeout = warmup_timeout_sec
+        self._request_timeout = request_timeout_sec
+        self._lock = threading.Lock()
+        self._process = None
+        self._conn = None
+        self._failed = False
+        self._closed = False
+        self._ready = False
+        if not lazy:
+            self.warmup()
+
+    def warmup_async(self) -> None:
+        threading.Thread(target=self.warmup, name="senko-worker-warmup", daemon=True).start()
+
+    def _dispose_locked(self, *, graceful: bool = False) -> None:
+        conn, proc = self._conn, self._process
+        self._conn = self._process = None
+        self._ready = False
+        if conn is not None:
+            if graceful:
+                try:
+                    conn.send(None)
+                except (OSError, EOFError):
+                    pass
+            conn.close()
+        if proc is not None and proc.pid is not None:
+            proc.join(timeout=0.35)
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(timeout=0.35)
+            if proc.is_alive():
+                proc.kill()
+                proc.join(timeout=0.35)
+            if not proc.is_alive():
+                proc.close()
+
+    def _fail_locked(self, reason: str) -> None:
+        if not self._failed:
+            print(f"[WARN] Live speaker embedding disabled: {reason}; recording and DoA continue.",
+                  file=sys.stderr, flush=True)
+        self._failed = True
+        self._dispose_locked()
+
+    def warmup(self) -> bool:
+        with self._lock:
+            if self._closed or self._failed:
+                return False
+            if self._ready:
+                return self.is_ready
+            ctx = mp.get_context("spawn")
+            parent, child = ctx.Pipe(duplex=True)
+            self._conn = parent
+            self._process = ctx.Process(target=self._target, args=(child,), daemon=True)
+            try:
+                self._process.start()
+                child.close()
+                if not parent.poll(self._warmup_timeout):
+                    self._fail_locked("worker warmup timed out")
+                    return False
+                kind, payload = parent.recv()
+                if kind != "ready":
+                    self._fail_locked(str(payload))
+                    return False
+                self._ready = True
+                return True
+            except (EOFError, OSError, RuntimeError, ValueError) as exc:
+                self._fail_locked(f"worker startup failed ({exc!r})")
+                return False
+            finally:
+                child.close()
+
+    @property
+    def is_ready(self) -> bool:
+        proc = self._process
+        if not self._ready or self._failed or self._closed or proc is None:
+            return False
+        try:
+            return proc.is_alive()
+        except ValueError:
+            return False
+
+    def embed(self, audio_f32: np.ndarray, sample_rate: int = 16000) -> np.ndarray | None:
+        if audio_f32 is None or audio_f32.size < int(sample_rate * 0.55):
+            return None
+        # Warmup runs on another thread; never stall caption delivery waiting for it.
+        if not self._lock.acquire(blocking=False):
+            return None
+        try:
+            if not self._ready or self._failed or self._closed:
+                return None
+            if not self.is_ready:
+                self._fail_locked("worker exited")
+                return None
+            # Sending a large PCM message can itself block if a native worker
+            # hangs before reading. Bound the complete exchange, not just recv().
+            conn = self._conn
+            results: queue.Queue = queue.Queue(maxsize=1)
+            request = (np.ascontiguousarray(audio_f32, dtype=np.float32), sample_rate)
+
+            def exchange():
+                try:
+                    conn.send(request)
+                    results.put(conn.recv())
+                except (EOFError, OSError, RuntimeError, ValueError) as exc:
+                    results.put(("error", f"worker disconnected ({exc!r})"))
+
+            threading.Thread(target=exchange, name="senko-worker-rpc", daemon=True).start()
+            try:
+                kind, payload = results.get(timeout=self._request_timeout)
+            except queue.Empty:
+                self._fail_locked("worker response timed out")
+                return None
+            if kind != "embedding":
+                self._fail_locked(str(payload))
+                return None
+            return payload
+        finally:
+            self._lock.release()
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._dispose_locked(graceful=True)
+
+
 @dataclass
 class SpeakerCluster:
     speaker_id: str
@@ -317,10 +485,6 @@ class SpeakerCluster:
         self.turns += 1
         self.speaking_sec += max(0.0, dur)
 
-    def record_overlap_turn(self, dur: float) -> None:
-        self.turns += 1
-        self.speaking_sec += max(0.0, dur)
-
     def to_meta(self) -> dict[str, Any]:
         return {
             "label": self.display_name,
@@ -348,7 +512,7 @@ class LiveSpeakerTagger:
         motion_r_threshold: float = 0.65,
         acoustic_new_spk_thr: float = 0.56,
         doa_new_spk_deg: float = 34.0,
-        enable_checkin_names: bool = True,
+        enable_checkin_names: bool = False,
         checkin_window_sec: float = 120.0,
         max_doa_frames: int = 15000,
     ):
@@ -391,13 +555,10 @@ class LiveSpeakerTagger:
     def _should_spawn_new_speaker(
         self,
         *,
-        can_spawn: bool,
         best_cos: float | None,
         best_ang: float | None,
         dur: float,
     ) -> bool:
-        if not can_spawn:
-            return False
         if best_cos is not None and best_ang is not None:
             if best_cos < self.acoustic_new_spk_thr and best_ang >= 20.0 and dur >= 1.0:
                 return True
@@ -410,7 +571,7 @@ class LiveSpeakerTagger:
 
     def rename_speaker(self, speaker_id: str, new_name: str) -> bool:
         new_name = new_name.strip()
-        if not new_name:
+        if not new_name or "UNKNOWN" in (speaker_id, new_name):
             return False
         with self._lock:
             for c in self._clusters:
@@ -425,13 +586,14 @@ class LiveSpeakerTagger:
 
     def tag_partial_doa(self, t0: float, t1: float) -> dict[str, Any]:
         """Fast 0ms speaker hint for live partial captions using DoA seat matching."""
-        angle_deg, _r, overlap = self._doa_summary(t0, t1)
+        angle_deg, doa_r, overlap = self._doa_summary(t0, t1)
         with self._lock:
-            if angle_deg is not None and self._clusters and self._is_stationary_doa_active():
+            if (angle_deg is not None and not overlap and doa_r >= self.motion_r_threshold
+                    and self._clusters and self._is_stationary_doa_active()):
                 angled = [c for c in self._clusters if c.seat_deg is not None]
                 if angled:
                     best = min(angled, key=lambda c: circular_distance_deg(angle_deg, c.seat_deg))
-                    if circular_distance_deg(angle_deg, best.seat_deg) <= self.doa_new_spk_deg:
+                    if circular_distance_deg(angle_deg, best.seat_deg) < self.doa_new_spk_deg:
                         return {
                             "speaker_id": best.speaker_id,
                             "speaker": best.display_name,
@@ -439,8 +601,8 @@ class LiveSpeakerTagger:
                             "overlap": overlap,
                         }
             return {
-                "speaker_id": self._clusters[-1].speaker_id if self._clusters else "SPEAKER_01",
-                "speaker": self._clusters[-1].display_name if self._clusters else "SPEAKER_01",
+                "speaker_id": "UNKNOWN",
+                "speaker": "UNKNOWN",
                 "angle_deg": round(angle_deg, 1) if angle_deg is not None else None,
                 "overlap": overlap,
             }
@@ -457,6 +619,20 @@ class LiveSpeakerTagger:
         dur = max(0.05, float(t1) - float(t0))
         angle_deg, doa_r, overlap = self._doa_summary(t0, t1)
 
+        def unknown(reason: str) -> dict[str, Any]:
+            return {
+                "speaker_id": "UNKNOWN", "speaker": "UNKNOWN", "renamed_to": None,
+                "angle_deg": round(angle_deg, 1) if angle_deg is not None else None,
+                "doa_r": round(doa_r, 3) if angle_deg is not None else None,
+                "overlap": overlap, "confidence": 0.0, "mode": reason,
+            }
+
+        # A mixed clip cannot safely establish or update a single voiceprint.
+        if overlap:
+            return unknown("unknown_overlap")
+        if not math.isfinite(doa_r) or doa_r < self.motion_r_threshold:
+            angle_deg = None
+
         emb = embedding
         if emb is None and self.embed_fn is not None and self.audio_buffer is not None and dur >= 0.60:
             clip = self.audio_buffer.slice_seconds(t0, t1)
@@ -464,22 +640,17 @@ class LiveSpeakerTagger:
                 emb = self.embed_fn(clip)
         if emb is not None:
             norm = float(np.linalg.norm(emb))
-            emb = (emb / norm) if norm > 1e-8 else None
+            emb = (emb / norm) if math.isfinite(norm) and norm > 1e-8 else None
 
         with self._lock:
             stationary = self._is_stationary_doa_active()
+            if emb is None and (angle_deg is None or not stationary):
+                return unknown("unknown_no_evidence")
             can_spawn = self.max_speakers == 0 or len(self._clusters) < self.max_speakers
-            chosen: SpeakerCluster | None = None
-            confidence = 0.5
-            mode = "fallback"
 
-            if self.max_speakers == 1 and self._clusters:
-                chosen = self._clusters[0]
-                confidence = 1.0
-                mode = "single_speaker"
-            elif not self._clusters:
+            if not self._clusters:
                 chosen = self._spawn_cluster()
-                confidence = 0.85 if (emb is not None or angle_deg is not None) else 0.5
+                confidence = 0.85
                 mode = "first_speaker"
             else:
                 scored: list[tuple[float, float | None, float | None, SpeakerCluster]] = []
@@ -505,33 +676,35 @@ class LiveSpeakerTagger:
                 scored.sort(key=lambda x: x[0], reverse=True)
                 best_fused, best_cos, best_ang, best_c = scored[0]
 
+                if best_cos is None and best_ang is None:
+                    return unknown("unknown_no_comparable_signal")
                 if self._should_spawn_new_speaker(
-                    can_spawn=can_spawn,
                     best_cos=best_cos,
                     best_ang=best_ang,
                     dur=dur,
                 ):
+                    if not can_spawn:
+                        return unknown("unknown_speaker_cap")
                     chosen = self._spawn_cluster()
                     confidence = 0.78
                     mode = "new_speaker_hybrid" if (best_cos is not None and best_ang is not None) else (
                         "new_speaker_acoustic" if best_cos is not None else "new_speaker_doa"
                     )
                 else:
+                    if best_cos is None and best_ang is not None and best_ang >= self.doa_new_spk_deg:
+                        return unknown("unknown_distant_seat")
+                    if best_cos is not None and best_cos < self.acoustic_new_spk_thr:
+                        return unknown("unknown_weak_voice")
                     chosen = best_c
                     confidence = max(0.0, min(1.0, best_fused))
                     if best_cos is not None and best_ang is not None:
                         mode = "short_doa_rescue" if dur < 1.5 else "hybrid_doa_campp"
                     elif best_cos is not None:
                         mode = "acoustic_campp"
-                    elif best_ang is not None:
-                        mode = "doa_only"
                     else:
-                        mode = "last_speaker_fallback"
+                        mode = "doa_only"
 
-            if not overlap or chosen.turns == 0:
-                chosen.update(emb, angle_deg if (stationary or chosen.turns == 0) else None, dur)
-            else:
-                chosen.record_overlap_turn(dur)
+            chosen.update(emb, angle_deg if (stationary or chosen.turns == 0) else None, dur)
 
             renamed_to = None
             if (

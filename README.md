@@ -184,3 +184,9 @@ On the recording laptop, set `"hub_url": "http://<private-host>:18765"` and `"hu
 ## Architecture and development
 
 Read [ARCHITECTURE.md](./ARCHITECTURE.md) for the data contract, [AGENTS.md](./AGENTS.md) for repo guidelines, and [CONTRIBUTING.md](./CONTRIBUTING.md) for testing and pull request instructions.
+
+## Recording resilience
+
+Live speaker embeddings run in a spawned process. If native embedding crashes, disconnects, or times out during an RPC, the recorder disables voiceprints for that session and continues raw audio, direction-of-arrival tagging (where available), and live transcription. A failure in the audio capture process itself can still interrupt capture. On the next recording start, valid WAV segments from dead recorder PIDs are reconciled without rewriting the audio or touching live sessions. Run `meeting-context repair` to reconcile earlier interrupted recordings explicitly.
+
+The synthetic regression suite exercises worker failure, stalls during PCM transfer, and stale-manifest recovery. Physical multi-hour capture and native model behavior still need hardware verification.

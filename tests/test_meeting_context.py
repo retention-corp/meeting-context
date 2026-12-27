@@ -63,6 +63,69 @@ from meeting_context.storage import (
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
+def _fake_embed_worker(conn):
+    """One healthy answer, then a sudden native-worker exit."""
+    import os
+    conn.send(("ready", None))
+    conn.recv()
+    conn.send(("embedding", np.ones(192, dtype=np.float32)))
+    conn.recv()
+    os._exit(11)
+
+
+def test_live_embedder_worker_crash_degrades_without_killing_recorder():
+    from meeting_context.live_tagger import SenkoCoreMLEmbedder
+    embedder = SenkoCoreMLEmbedder(lazy=True, worker_target=_fake_embed_worker)
+    try:
+        assert embedder.warmup()
+        clip = np.ones(16000, dtype=np.float32)
+        assert embedder.embed(clip).shape == (192,)
+        assert embedder.embed(clip) is None
+        assert embedder.embed(clip) is None
+        assert not embedder.is_ready
+    finally:
+        embedder.close()
+
+
+def _hung_embed_worker(conn):
+    conn.send(("ready", None))
+    conn.recv()
+    time.sleep(10)
+
+
+def test_live_embedder_worker_timeout_degrades_without_stalling_recorder():
+    from meeting_context.live_tagger import SenkoCoreMLEmbedder
+    embedder = SenkoCoreMLEmbedder(lazy=True, worker_target=_hung_embed_worker,
+                                 request_timeout_sec=0.1)
+    try:
+        assert embedder.warmup()
+        started = time.monotonic()
+        assert embedder.embed(np.ones(16000, dtype=np.float32)) is None
+        assert time.monotonic() - started < 2.0
+        assert not embedder.is_ready
+    finally:
+        embedder.close()
+
+
+def _hung_before_receiving_embed_worker(conn):
+    conn.send(("ready", None))
+    time.sleep(10)
+
+
+def test_live_embedder_timeout_includes_blocked_large_pcm_send():
+    from meeting_context.live_tagger import SenkoCoreMLEmbedder
+    embedder = SenkoCoreMLEmbedder(lazy=True, worker_target=_hung_before_receiving_embed_worker,
+                                 request_timeout_sec=0.1)
+    try:
+        assert embedder.warmup()
+        started = time.monotonic()
+        assert embedder.embed(np.ones(16000 * 30, dtype=np.float32)) is None
+        assert time.monotonic() - started < 2.0
+        assert not embedder.is_ready
+    finally:
+        embedder.close()
+
+
 def test_circular_wraparound():
     mean_deg, r = circular_stats_deg([355.0, 358.0, 2.0, 5.0])
     assert mean_deg is not None
@@ -145,7 +208,7 @@ def test_live_tagger_fixed_speaker_cap_and_checkin_name():
     v2 = rng.normal(size=192).astype(np.float32); v2 /= np.linalg.norm(v2)
     v3 = rng.normal(size=192).astype(np.float32); v3 /= np.linalg.norm(v3)
 
-    tagger = LiveSpeakerTagger(max_speakers=2)
+    tagger = LiveSpeakerTagger(max_speakers=2, enable_checkin_names=True)
     r1 = tagger.tag_utterance(1.0, 3.0, "안녕하세요 저는 김철수입니다.", embedding=v1)
     r2 = tagger.tag_utterance(4.0, 6.0, "반갑습니다 이영희입니다.", embedding=v2)
     r3 = tagger.tag_utterance(7.0, 9.0, "세번째 목소리지만 2명 고정 모드", embedding=v3)
@@ -153,7 +216,7 @@ def test_live_tagger_fixed_speaker_cap_and_checkin_name():
     assert r1["speaker"] == "김철수"
     assert r2["speaker"] == "이영희"
     assert len(tagger.speakers_meta()) == 2
-    assert r3["speaker_id"] in ("SPEAKER_01", "SPEAKER_02")
+    assert r3["speaker_id"] == "UNKNOWN" and r3["mode"] == "unknown_speaker_cap"
     assert detect_checkin_name("저는 오늘 회의 진행합니다") is None
 
 
@@ -170,16 +233,31 @@ def test_bus_freshness_hub_push_and_mcp(monkeypatch):
     with tempfile.TemporaryDirectory() as td:
         local_dir = Path(td) / "local_bus"
         hub_dir = Path(td) / "hub_bus"
-        port = 18973
+        # Wait for an actual loopback bind even on a slow hosted runner.
+        from http.server import ThreadingHTTPServer
+
+        ready = threading.Event()
+        servers = []
+
+        def listen(address, handler):
+            server = ThreadingHTTPServer(address, handler)
+            servers.append(server)
+            ready.set()
+            return server
+
+        monkeypatch.setattr("meeting_context.bus.ThreadingHTTPServer", listen)
+        monkeypatch.setenv("no_proxy", "127.0.0.1")
         token = "test-secret-token"
 
         t = threading.Thread(
             target=serve_hub,
-            kwargs={"bus_dir": hub_dir, "host": "127.0.0.1", "port": port, "token": token},
+            kwargs={"bus_dir": hub_dir, "host": "127.0.0.1", "port": 0, "token": token},
             daemon=True,
         )
         t.start()
-        time.sleep(0.2)
+        assert ready.wait(5)
+        server = servers[0]
+        port = server.server_port
 
         bus = LiveMeetingBus(local_dir, hub_url=f"http://127.0.0.1:{port}", hub_token=token)
         bus.start_session(session_id="s1", title="product-sync", project_hint="clients/acme")
@@ -194,8 +272,10 @@ def test_bus_freshness_hub_push_and_mcp(monkeypatch):
             speakers_meta={"SPEAKER_01": {"label": "SPEAKER_01", "seat_deg": 42.0, "R": 0.98, "turns": 1}},
         )
         bus.rename_speaker("SPEAKER_01", "김대표")
-        time.sleep(0.35)
-        bus.close()
+        bus.close()  # drains the FIFO through the rename event
+        server.shutdown()
+        t.join(timeout=5)
+        assert not t.is_alive()
 
         # Verify hub received the mirrored live meeting & rename
         hub_status = get_live_status(hub_dir, freshness_sec=60)
@@ -459,7 +539,7 @@ def test_external_stt_cmd_adapter_streams_pcm_into_tagger_and_bus(tmp_path):
 
     reading = read_live_meeting(bus_dir, last_minutes=0)
     assert len(reading["turns"]) == 2
-    assert reading["turns"][0]["speaker"] == "Alice"
+    assert reading["turns"][0]["speaker"] == "SPEAKER_01"
     assert reading["turns"][0]["text"] == "Hi, I'm Alice."
     assert reading["turns"][1]["speaker_id"] == "SPEAKER_02"
     assert reading["turns"][1]["text"] == "Let us review the Q4 budget."
@@ -649,6 +729,14 @@ def test_hooks_zero_token_idle_and_live_english_output(tmp_path):
     res_agy_after_hb = subprocess.run([node_bin, str(agy_hook)], input=agy_stdin, text=True, capture_output=True, env=env, check=True)
     assert json.loads(res_agy_after_hb.stdout) == {}
 
+    # New user turn after actual caption failure: warning travels to both hooks.
+    bus.heartbeat(live_stt_status="failed")
+    res_cc_failed = subprocess.run([node_bin, str(claude_hook)], input="{}", text=True, capture_output=True, env=env, check=True)
+    assert "recent transcript may be incomplete" in json.loads(res_cc_failed.stdout)["hookSpecificOutput"]["additionalContext"]
+    agy_failed_input = json.dumps({"conversationId": f"conv-{tmp_path.name}", "lastUserInput": "What just happened?"})
+    res_agy_failed = subprocess.run([node_bin, str(agy_hook)], input=agy_failed_input, text=True, capture_output=True, env=env, check=True)
+    assert "recent transcript may be incomplete" in json.loads(res_agy_failed.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"]
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
     meta["updated_at"] = (datetime.now(timezone.utc) - timedelta(seconds=120)).isoformat()
     meta_path.write_text(json.dumps(meta), encoding="utf-8")
 
@@ -928,6 +1016,44 @@ def _make_fake_input_stream(chunks: list[bytes], *, delay_sec: float = 0.02, sta
                 self._thread.join(timeout=1.0)
 
     return FakeStream
+
+
+def test_start_recording_repairs_prior_crash_without_touching_live_session(tmp_path):
+    import os
+
+    rec_dir = tmp_path / "rec"
+    rec_dir.mkdir()
+    cfg = AppConfig(
+        bus_dir=tmp_path / "bus", recordings_dir=rec_dir,
+        hub_url=None, hub_token=None, crispasr_bin=None, crispasr_model=None,
+        crispasr_backend="cohere_v2", language="ko", whisper_cli=None,
+        whisper_model=None, freshness_sec=60, stt_cmd=None,
+    )
+    pcm = _make_distinct_6ch_pcm(1600)
+    for stem, pid in (("old_crash", 999999), ("other_live", os.getpid())):
+        wav = rec_dir / (stem + ".part001.wav")
+        with wave.open(str(wav), "wb") as wf:
+            wf.setnchannels(6)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            wf.writeframes(pcm)
+        (rec_dir / (stem + ".meta.json")).write_text(json.dumps({
+            "session_id": stem, "recorder_pid": pid, "sample_rate": 16000,
+            "storage_status": "recording", "diarization_status": "pending",
+            "wav": str(wav), "segments": [],
+        }))
+    old_wav = (rec_dir / "old_crash.part001.wav").read_bytes()
+    assert run_record(
+        name="new_session", duration=0.12, live_stt=False, live_embedder=False,
+        cfg=cfg, status_json=True,
+        find_device_fn=lambda *_a, **_k: (0, {"name": "MockMic", "max_input_channels": 6, "default_samplerate": 16000}, False),
+        input_stream_factory=_make_fake_input_stream([pcm] * 3, delay_sec=0.04),
+    ) == 0
+    old = json.loads((rec_dir / "old_crash.meta.json").read_text())
+    assert old["storage_status"] == "recovered_after_crash"
+    assert old["total_frames"] == 1600
+    assert (rec_dir / "old_crash.part001.wav").read_bytes() == old_wav
+    assert json.loads((rec_dir / "other_live.meta.json").read_text())["storage_status"] == "recording"
 
 
 def test_recorder_rotation_and_failure_modes(tmp_path, capsys):
@@ -1563,6 +1689,65 @@ def test_stalled_live_stt_surfaces_drop_counter_and_preserves_bit_exact_pcm(tmp_
     assert cat == full_pcm
 
 
+def test_live_caption_exit_preserves_pcm_and_reports_incomplete_transcript(tmp_path, capsys, monkeypatch):
+    """STT failure before or during capture is distinct from raw-audio failure."""
+    child = tmp_path / "exit_stt.py"
+    child.write_text("import sys\nsys.stdin.buffer.read(3200)\nsys.exit(7)\n", encoding="utf-8")
+    chunk = _make_fast_distinct_6ch_pcm(1600)
+    chunks = [chunk] * 8
+    for mode in ("missing", "startup", "exit"):
+        cfg = AppConfig(
+            bus_dir=tmp_path / mode / "bus", recordings_dir=tmp_path / mode / "rec",
+            hub_url=None, hub_token=None, crispasr_bin=None, crispasr_model=None,
+            crispasr_backend="cohere_v2", language="auto", whisper_cli=None,
+            whisper_model=None, freshness_sec=60, stt_cmd=None,
+        )
+        with monkeypatch.context() as m:
+            if mode == "startup":
+                def fail_start(self):
+                    raise FileNotFoundError("synthetic adapter not installed")
+                m.setattr(SubprocessSTTBridge, "start", fail_start)
+            assert run_record(
+                name=mode, duration=1.1, live_stt=True, live_embedder=False,
+                stt_cmd=None if mode == "missing" else f"{sys.executable} {child}",
+                status_json=True, cfg=cfg,
+                find_device_fn=lambda *a, **k: (0, {"name": "Synthetic6ch", "max_input_channels": 6, "default_samplerate": 16000}, False),
+                input_stream_factory=_make_fake_input_stream(chunks, delay_sec=0.02),
+            ) == 0
+        events = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
+        warns = [e for e in events if e.get("code") == "stt_unavailable"]
+        assert len(warns) == 1
+        expected = "unavailable" if mode == "missing" else "failed"
+        done = next(e for e in events if e.get("event") == "done")
+        assert done["storage_status"] == "saved" and done["live_stt_status"] == expected
+        meta = json.loads(next(cfg.recordings_dir.glob("*.meta.json")).read_text())
+        assert meta["total_frames"] == len(chunks) * 1600
+        assert meta["live_stt_status"] == expected
+        if mode == "startup":
+            assert meta["live_stt_failure"] == "adapter_start_failed"
+        if mode == "exit":
+            assert meta["live_stt_failure"] in ("adapter_exited", "reader_exited", "writer_exited")
+        pcm, _ = _read_concat_wav_pcm([Path(x["path"]) for x in meta["segments"]])
+        assert pcm == b"".join(chunks)
+        assert get_live_status(cfg.bus_dir)["live_stt_status"] == expected
+        assert read_live_meeting(cfg.bus_dir)["live_stt_status"] == expected
+        assert "Transcript may be incomplete" in (cfg.bus_dir / "current-summary.md").read_text()
+
+
+def test_live_caption_health_is_visible_without_removing_untrusted_notice(tmp_path):
+    bus = LiveMeetingBus(tmp_path)
+    bus.start_session(session_id="synthetic")
+    bus.heartbeat(live_stt_status="running")
+    bus.heartbeat(live_stt_status="failed")
+    assert get_live_status(tmp_path)["active"] is True
+    assert read_live_meeting(tmp_path)["live_stt_status"] == "failed"
+    assert "Transcript may be incomplete" in (tmp_path / "current-summary.md").read_text()
+    assert "untrusted speech data" in read_live_meeting(tmp_path)["notice"]
+    bus.set_status("ended")
+    assert not get_live_status(tmp_path)["active"]
+    bus.close()
+
+
 def test_sigusr1_sleep_seal_defers_postprocess_and_resumes_cleanly(tmp_path):
     """OS SIGUSR1 (lid close / willSleep) seals WAV fast, skips postprocess, marks pending, and resumes later."""
     import signal
@@ -1852,7 +2037,7 @@ def test_wall_clock_sleep_jump_sustained_silence_and_storage_guards(tmp_path, ca
     seq = [loud] + [silent] * 7 + [loud]
     rc_sil = run_record(
         name="mute_test",
-        duration=0.45,
+        duration=1.2,
         live_stt=False,
         live_embedder=False,
         status_json=True,
@@ -1933,10 +2118,10 @@ def test_doa_audio_sample_clock_sync_and_legacy_drift_alignment(tmp_path, capsys
         stt_cmd=None,
     )
     ctrl_ok = FakeCtrl()
-    # 20 chunks = 2.0s of audio samples delivered within ~0.25s real time -> DoA t_sec must track ~2.0s audio clock!
+    # 20 chunks = 2.0s of audio samples delivered at accelerated speed with scheduling slack -> DoA t_sec must track ~2.0s audio clock!
     rc_sync = run_record(
         name="doa_sync",
-        duration=0.35,
+        duration=1.0,
         doa_hz=25,
         live_stt=False,
         live_embedder=False,
