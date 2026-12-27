@@ -182,6 +182,18 @@ class SubprocessSTTBridge:
             return self._proc.returncode
         return None
 
+    def failure_reason(self) -> str | None:
+        """Detect an unexpected process or pipe-worker exit before normal stop."""
+        if self._stopped.is_set() or self._proc is None:
+            return None
+        if self._proc.poll() is not None:
+            return "adapter_exited"
+        if self._reader_t is not None and not self._reader_t.is_alive():
+            return "reader_exited"
+        if self._writer_t is not None and not self._writer_t.is_alive():
+            return "writer_exited"
+        return None
+
     @property
     def dropped_chunks(self) -> int:
         return self._dropped_chunks

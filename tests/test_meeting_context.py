@@ -729,6 +729,14 @@ def test_hooks_zero_token_idle_and_live_english_output(tmp_path):
     res_agy_after_hb = subprocess.run([node_bin, str(agy_hook)], input=agy_stdin, text=True, capture_output=True, env=env, check=True)
     assert json.loads(res_agy_after_hb.stdout) == {}
 
+    # New user turn after actual caption failure: warning travels to both hooks.
+    bus.heartbeat(live_stt_status="failed")
+    res_cc_failed = subprocess.run([node_bin, str(claude_hook)], input="{}", text=True, capture_output=True, env=env, check=True)
+    assert "recent transcript may be incomplete" in json.loads(res_cc_failed.stdout)["hookSpecificOutput"]["additionalContext"]
+    agy_failed_input = json.dumps({"conversationId": f"conv-{tmp_path.name}", "lastUserInput": "What just happened?"})
+    res_agy_failed = subprocess.run([node_bin, str(agy_hook)], input=agy_failed_input, text=True, capture_output=True, env=env, check=True)
+    assert "recent transcript may be incomplete" in json.loads(res_agy_failed.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"]
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
     meta["updated_at"] = (datetime.now(timezone.utc) - timedelta(seconds=120)).isoformat()
     meta_path.write_text(json.dumps(meta), encoding="utf-8")
 
@@ -1679,6 +1687,65 @@ def test_stalled_live_stt_surfaces_drop_counter_and_preserves_bit_exact_pcm(tmp_
     cat, counts = _read_concat_wav_pcm([Path(s["path"]) for s in meta["segments"]])
     assert sum(counts) == num_chunks * frames_per_chunk
     assert cat == full_pcm
+
+
+def test_live_caption_exit_preserves_pcm_and_reports_incomplete_transcript(tmp_path, capsys, monkeypatch):
+    """STT failure before or during capture is distinct from raw-audio failure."""
+    child = tmp_path / "exit_stt.py"
+    child.write_text("import sys\nsys.stdin.buffer.read(3200)\nsys.exit(7)\n", encoding="utf-8")
+    chunk = _make_fast_distinct_6ch_pcm(1600)
+    chunks = [chunk] * 8
+    for mode in ("missing", "startup", "exit"):
+        cfg = AppConfig(
+            bus_dir=tmp_path / mode / "bus", recordings_dir=tmp_path / mode / "rec",
+            hub_url=None, hub_token=None, crispasr_bin=None, crispasr_model=None,
+            crispasr_backend="cohere_v2", language="auto", whisper_cli=None,
+            whisper_model=None, freshness_sec=60, stt_cmd=None,
+        )
+        with monkeypatch.context() as m:
+            if mode == "startup":
+                def fail_start(self):
+                    raise FileNotFoundError("synthetic adapter not installed")
+                m.setattr(SubprocessSTTBridge, "start", fail_start)
+            assert run_record(
+                name=mode, duration=1.1, live_stt=True, live_embedder=False,
+                stt_cmd=None if mode == "missing" else f"{sys.executable} {child}",
+                status_json=True, cfg=cfg,
+                find_device_fn=lambda *a, **k: (0, {"name": "Synthetic6ch", "max_input_channels": 6, "default_samplerate": 16000}, False),
+                input_stream_factory=_make_fake_input_stream(chunks, delay_sec=0.02),
+            ) == 0
+        events = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
+        warns = [e for e in events if e.get("code") == "stt_unavailable"]
+        assert len(warns) == 1
+        expected = "unavailable" if mode == "missing" else "failed"
+        done = next(e for e in events if e.get("event") == "done")
+        assert done["storage_status"] == "saved" and done["live_stt_status"] == expected
+        meta = json.loads(next(cfg.recordings_dir.glob("*.meta.json")).read_text())
+        assert meta["total_frames"] == len(chunks) * 1600
+        assert meta["live_stt_status"] == expected
+        if mode == "startup":
+            assert meta["live_stt_failure"] == "adapter_start_failed"
+        if mode == "exit":
+            assert meta["live_stt_failure"] in ("adapter_exited", "reader_exited", "writer_exited")
+        pcm, _ = _read_concat_wav_pcm([Path(x["path"]) for x in meta["segments"]])
+        assert pcm == b"".join(chunks)
+        assert get_live_status(cfg.bus_dir)["live_stt_status"] == expected
+        assert read_live_meeting(cfg.bus_dir)["live_stt_status"] == expected
+        assert "Transcript may be incomplete" in (cfg.bus_dir / "current-summary.md").read_text()
+
+
+def test_live_caption_health_is_visible_without_removing_untrusted_notice(tmp_path):
+    bus = LiveMeetingBus(tmp_path)
+    bus.start_session(session_id="synthetic")
+    bus.heartbeat(live_stt_status="running")
+    bus.heartbeat(live_stt_status="failed")
+    assert get_live_status(tmp_path)["active"] is True
+    assert read_live_meeting(tmp_path)["live_stt_status"] == "failed"
+    assert "Transcript may be incomplete" in (tmp_path / "current-summary.md").read_text()
+    assert "untrusted speech data" in read_live_meeting(tmp_path)["notice"]
+    bus.set_status("ended")
+    assert not get_live_status(tmp_path)["active"]
+    bus.close()
 
 
 def test_sigusr1_sleep_seal_defers_postprocess_and_resumes_cleanly(tmp_path):

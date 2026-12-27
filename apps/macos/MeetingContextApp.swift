@@ -154,6 +154,7 @@ enum L10n {
     }
     static var clipTag: String { t(" · ⚠️Clip", " · ⚠️음량 큼") }
     static var lowDiskTag: String { t(" · ⚠️Low Disk", " · ⚠️디스크 부족") }
+    static var captionsUnavailable: String { t("⚠️ Live captions unavailable · audio recording continues", "⚠️ 실시간 자막 중단 · 오디오 녹음 계속") }
     static var silenceTag: String { t(" · ⚠️Muted?", " · ⚠️무음 지속") }
     static func statusLive(time: String, doa: String, speakers: Int, clip: String, disk: String, silence: String) -> String {
         t(
@@ -317,6 +318,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var clipWarn: Bool = false
     private var diskWarn: Bool = false
     private var sttDroppedChunks: Int = 0
+    private var sttUnavailable: Bool = false
     private var activeSegmentIndex: Int = 1
     private var userRequestedStop: Bool = false
     private var sleepSealedDuringRecording: Bool = false
@@ -1010,7 +1012,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 let silTag = silenceWarn ? L10n.silenceTag : ""
                 statusLabel.stringValue = L10n.statusLive(time: tStr, doa: doaStr, speakers: detectedSpeakers, clip: clipTag, disk: diskTag, silence: silTag)
                 statusLabel.textColor = (diskWarn || silenceWarn) ? .systemOrange : .systemRed
-                liveMetricLabel.stringValue = L10n.liveMetrics(rms: lastRms, doaRows: lastDoaRows, turns: liveTurnsCount, segmentIndex: activeSegmentIndex, sttDropped: sttDroppedChunks)
+                if sttUnavailable {
+                    liveMetricLabel.stringValue = L10n.captionsUnavailable
+                    statusLabel.textColor = .systemOrange
+                } else {
+                    liveMetricLabel.stringValue = L10n.liveMetrics(rms: lastRms, doaRows: lastDoaRows, turns: liveTurnsCount, segmentIndex: activeSegmentIndex, sttDropped: sttDroppedChunks)
+                }
             }
             primaryButton.title = autoProcess ? L10n.stopFinalizeButton : L10n.stopMeetingButton
             primaryButton.isEnabled = true
@@ -1170,6 +1177,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         clipWarn = false
         diskWarn = false
         sttDroppedChunks = 0
+        sttUnavailable = false
         activeSegmentIndex = 1
         userRequestedStop = false
         sleepSealedDuringRecording = false
@@ -1285,6 +1293,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         case "started":
             if let ch = obj["channels"] as? Int { self.channels = ch }
             if let bd = obj["bus_dir"] as? String, !bd.isEmpty { self.busDir = bd }
+            if let stt = obj["live_stt_status"] as? String { self.sttUnavailable = stt == "failed" || stt == "unavailable" }
             self.updateUI()
         case "tick":
             self.lastElapsed = (obj["elapsed"] as? Double) ?? self.lastElapsed
@@ -1297,6 +1306,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self.silenceWarn = (obj["silence_warning"] as? Bool) ?? false
             self.clipWarn = (obj["clip_warning"] as? Bool) ?? false
             self.diskWarn = (obj["disk_warning"] as? Bool) ?? self.diskWarn
+            if let stt = obj["live_stt_status"] as? String { self.sttUnavailable = stt == "failed" || stt == "unavailable" }
             if let dropped = obj["stt_dropped_chunks"] as? Int {
                 self.sttDroppedChunks = dropped
             }
@@ -1319,6 +1329,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             } else if code == "sustained_silence" {
                 self.silenceWarn = true
                 self.notify(title: L10n.notifySilenceTitle, body: msg)
+            } else if code == "stt_unavailable" {
+                self.sttUnavailable = true
+                self.currentPartialLine = ""
+                self.refreshTranscriptView()
             } else if code == "stt_backpressure", let dropped = obj["stt_dropped_chunks"] as? Int {
                 self.sttDroppedChunks = max(self.sttDroppedChunks, dropped)
             }

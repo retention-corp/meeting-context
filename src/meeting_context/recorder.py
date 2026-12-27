@@ -312,23 +312,53 @@ def run_record(
         def on_stt_stderr(line: str) -> None:
             print(f"[STT] {line}", file=sys.stderr, flush=True)
 
+        live_stt_status = "disabled"
+        stt_failure: str | None = None
         if live_stt:
-            stt_bridge = create_stt_bridge(
-                cfg,
-                stt_cmd=stt_cmd,
-                language=lang,
-                on_event=on_stt_event,
-                on_stderr=on_stt_stderr,
-            )
-        live_stt_active = stt_bridge is not None
+            try:
+                stt_bridge = create_stt_bridge(
+                    cfg, stt_cmd=stt_cmd, language=lang,
+                    on_event=on_stt_event, on_stderr=on_stt_stderr,
+                )
+                if stt_bridge is not None:
+                    stt_bridge.start()
+                    live_stt_status = "running"
+                else:
+                    live_stt_status = "unavailable"
+            except (OSError, ValueError):
+                live_stt_status = "failed"
+                stt_failure = "adapter_start_failed"
+                stt_bridge = None
+        live_stt_active = live_stt_status == "running"
         stt_adapter = stt_bridge.adapter if stt_bridge is not None else None
-        if stt_bridge is not None:
-            stt_bridge.start()
-        elif live_stt and not status_json:
-            print(
-                "[INFO] No live STT command or CrispASR model found; live captions disabled (audio + DoA still recording).",
-                file=sys.stderr,
-            )
+        def publish_stt_state() -> None:
+            # A failed status mirror must not interrupt PCM capture/cleanup.
+            try:
+                bus.heartbeat(live_stt_status=live_stt_status)
+            except OSError:
+                print("[WARNING] Could not write live caption status to the context bus.", file=sys.stderr, flush=True)
+
+        publish_stt_state()
+        if live_stt_status in ("failed", "unavailable"):
+            emit({"event": "warning", "code": "stt_unavailable", "live_stt_status": live_stt_status,
+                  "message": "Live captions unavailable; recording audio without live captions."})
+            if not status_json:
+                print("[WARNING] Live captions unavailable; recording audio without live captions.", file=sys.stderr, flush=True)
+
+        def check_stt_health() -> None:
+            nonlocal live_stt_status, stt_failure
+            if live_stt_status != "running" or stt_bridge is None:
+                return
+            reason = stt_bridge.failure_reason()
+            if reason is None:
+                return
+            stt_failure = reason
+            live_stt_status = "failed"
+            publish_stt_state()
+            emit({"event": "warning", "code": "stt_unavailable", "live_stt_status": live_stt_status,
+                  "message": "Live captions stopped unexpectedly; audio recording continues."})
+            if not status_json:
+                print("[WARNING] Live captions stopped unexpectedly; audio recording continues.", file=sys.stderr, flush=True)
 
         stop_event = threading.Event()
         defer_postprocess = False
@@ -456,6 +486,8 @@ def run_record(
                 "doa_clock_source": "audio_sample_clock",
                 "clock_drift_sec": round(drift, 3) if drift is not None else None,
                 "live_stt": live_stt_active,
+                "live_stt_status": live_stt_status,
+                "live_stt_failure": stt_failure,
                 "stt_adapter": stt_adapter,
                 "live_stt_dropped_chunks": _stt_dropped(),
                 "live_turns": live_turns_count,
@@ -611,6 +643,8 @@ def run_record(
                 "max_segment_bytes": int(writer.max_segment_bytes),
                 "device": dev_info["name"],
                 "live_stt": live_stt_active,
+                "live_stt_status": live_stt_status,
+                "live_stt_failure": stt_failure,
                 "stt_adapter": stt_adapter,
                 "speakers_config": speakers,
             }
@@ -718,7 +752,7 @@ def run_record(
                                 )
                         if ch0_bytes:
                             ring_buf.append_s16le(ch0_bytes)
-                            if stt_bridge is not None:
+                            if stt_bridge is not None and live_stt_status == "running":
                                 stt_bridge.feed_s16le(ch0_bytes)
                                 dropped = stt_bridge.dropped_chunks
                                 if dropped > 0 and not stt_drop_warned:
@@ -740,6 +774,7 @@ def run_record(
                         break
 
                     now = time.monotonic()
+                    check_stt_health()
                     now_wall = wall_fn()
                     wall_jump = (now_wall - prev_wall) - (now - prev_mono)
                     prev_wall = now_wall
@@ -848,6 +883,7 @@ def run_record(
                                     "segment_index": writer.current_segment_index,
                                     "disk_warning": disk_warned,
                                     "stt_dropped_chunks": stt_dropped,
+                                    "live_stt_status": live_stt_status,
                                     "audio_input_overflows": audio_input_overflows,
                                 }
                             )
@@ -884,7 +920,7 @@ def run_record(
                     ch0_bytes, _, _ = extract_ch0_s16le(chunk, rec_channels)
                     if ch0_bytes:
                         ring_buf.append_s16le(ch0_bytes)
-                        if stt_bridge is not None:
+                        if stt_bridge is not None and live_stt_status == "running":
                             stt_bridge.feed_s16le(ch0_bytes)
         except Exception as exc:
             if storage_error is None:
@@ -910,8 +946,12 @@ def run_record(
                 doa_thread.join(timeout=2.0)
             if ctrl is not None:
                 ctrl.close()
+            check_stt_health()
             if stt_bridge is not None:
                 stt_bridge.stop(drain_timeout_sec=6.0)
+            if live_stt_status == "running":
+                live_stt_status = "ended"
+                publish_stt_state()
             if embedder is not None:
                 embedder.close()
 
@@ -1060,6 +1100,7 @@ def run_record(
                 "clipped_chunks": clipped_chunks,
                 "doa_frames": doa_count,
                 "live_turns": live_turns_count,
+                "live_stt_status": live_stt_status,
                 "stt_dropped_chunks": _stt_dropped(),
                 "audio_input_overflows": audio_input_overflows,
             }
