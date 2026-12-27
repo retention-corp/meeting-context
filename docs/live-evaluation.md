@@ -6,10 +6,10 @@ A plausible caption can implicate the wrong person if a quotation renames a seat
 
 Use three independent changes at most. Keep each only if it fixes its labeled failure without losing clear turns, changing PCM, hiding the untrusted-speech notice or breaking earlier checks. Compare the same workload, including wall time and traced allocations. Investigate a sustained cost increase before adoption. Reject a failed change in isolation and record the result. Real accuracy, latency and continuity require a separate hardware gate.
 
-## Proposed follow-up
+## Original evaluation scope
 
 **Keep live captions anonymous under uncertainty and isolate malformed STT and recovery records.**
-Base this branch on draft PR #1 (`c0eedbd`, main `d5cb616`). Review the incremental diff only. The capture loop, callback, PCM writer, embedding worker and deployment stay unchanged. This is a local draft pending hardware observation and hosted validation.
+The three evaluation changes were based on `c0eedbd` (main `d5cb616`). Draft PR #1 now includes these changes and the later caption-health update at `8b127bc`. The additional verification below is local and changes no application code.
 
 ## Reproduce
 
@@ -86,10 +86,38 @@ All three targeted checks passed. No candidate was rolled back. Before rollout, 
 | Isolated worker fault or stale-session fixture | Confirm uninterrupted PCM and captions during worker loss, then idempotent recovery after simulated recorder loss. Report the uncaptured interval separately. Keep audio, identity maps, crash reports and transcripts local. |
 | Confirmed user correction or opt-in labeled replay | Add a minimized anonymous synthetic regression and compare before changing a threshold. Check RSS and tail latency on the same device. Flag loss of clear IDs or coverage for review. |
 
-No timer, background agent, paid API or continuous polling. Idle, ended and stale sessions inject no meeting text. Hardware observation and a new hosted run remain open.
+No timer, background agent, paid API or continuous polling. Idle, ended and stale sessions inject no meeting text. Physical observation remains open. See the verification record below for runner status.
 
 ## Follow-up: make missing live captions visible without stopping capture
 
 A live bus heartbeat describes capture/session freshness, not the health of the speech-to-text subprocess. A missing adapter, spawn failure, or exited adapter/reader/writer previously could leave the raw recording active while the UI/hooks appeared to be waiting for captions. Expose `live_stt_status` independently in the recorder manifest, events, live bus, MCP response and hooks; show a persistent caption-unavailable warning in the macOS recording window. Keep the raw recording and existing post-processing path independent. Do not automatically restart a model process or invent a speaker name.
 
 Synthetic cases: unavailable adapter, simulated spawn failure, and adapter exits after accepting a PCM chunk. All three retained 12,800 accepted 6-channel frames exactly, emitted one unavailable warning, saved a manifest with distinct capture/caption status, and exposed the warning in the bus. Claude and Antigravity hook checks verified the incomplete-transcript notice and unchanged zero-output idle/stale behavior. The full local suite passed 43/43 in 17.04 s; offline evaluator retained all prior invariants (PCM and channel zero exact, 3/3 clear IDs, 0/4 false IDs, 2/2 good captions, 16,000 recovered frames). Temporary macOS build succeeded. This does not prove long-running real-device accuracy or detect every hung-but-alive adapter; existing backpressure detection remains in place. No live microphone or production installation was touched.
+
+## Follow-up PR draft — exercise fault isolation and recovery across 4 GiB
+
+Base this test-only change on `8b127bc`. No merge, deployment or production configuration change is required for these checks. The current PR head passed all 43 tests on local arm64 macOS with Python 3.13 and built the app into a separate directory. Linux CI passed. The first macOS attempt in run 52038102268 ended with no assigned runner and zero executed steps.
+
+### Run without a device
+
+Use the project test environment. Specify a writable scratch volume outside any recording directory. The four-second probe requires only Python and NumPy. The optional long case requires 12 GiB free and writes 4.32 GB once. Both use automatically cleaned temporary subdirectories. The synthetic worker disconnect warning is expected. The opt-in test file is outside normal pytest discovery.
+
+```bash
+export PYTHONPATH="$PWD/src"
+python3 tests/verify_continuity.py --scratch "$SCRATCH_DIR"
+# Include the accelerated multi-hour test
+python3 tests/verify_continuity.py --scratch "$SCRATCH_DIR" --long
+```
+
+- **Worker loss.** A mock subprocess reads channel zero in one-second blocks. A separate embedding child returns one vector and then exits abruptly on request two. The recorder and bus preserve four ordered finals, three WAV parts, 64,000 frames and all 768,000 PCM bytes. After the exit, attribution falls back to the existing seat, a new seat and finally UNKNOWN as directional evidence disappears. No DoA read errors or dropped STT chunks. The synthetic clock ends 0.25 s ahead during the intentional gap after the final callback.
+- **Recorder loss.** A spawned process writes 22,500 seconds of deterministic 16 kHz, six-channel PCM in seven-second blocks. It exits without closing the last WAV or finalizing a stale manifest. Reconciliation found seven files, 360,000,000 frames and one pending job. The second pass made no changes. Every one of the 4,320,000,000 bytes matched a separately regenerated stream, and WAV modification times were unchanged. Manifest repair took 12.27 ms in one run. This covers complete submitted writes and a process exit. It cannot simulate a power failure, a torn write or physical USB timing.
+- **Local model smoke.** Eight synthetic two-second inputs produced eight finite unit-normalized 192-element vectors in the installed Senko child. Warmup took 7.61 s, the first request took 48.4 ms and the following seven took 6.23–7.34 ms. Peak child RSS was about 461 MiB. The synthetic speech replay above also passed with embeddings enabled, retaining the sentence pair and anonymous seat at 60°. These values cover a single device and model.
+- **Test portability.** When the Python 3.12 interpreter lived on a scratch path with spaces, three tests failed because the fixture commands split the executable path. Quote both script and interpreter as shell arguments, including the exit fixture where the wrong command could still satisfy the failure check. With this correction 43/43 passed on Python 3.12 and 43/43 on 3.13. The worker-loss check passed on both.
+
+For physical acceptance, use only an explicitly authorized test session after any active recording has ended. Keep crash diagnostics local and match incident time and process lifetime before attributing a fault. The disconnected-worker simulation uses a process exit code, not a reproduction of a native memory fault.
+
+### Hosted runner investigation
+
+[Attempt 2 of run 52038102268](https://github.com/retention-corp/meeting-context/actions/runs/52038102268/attempts/2) acquired a macOS runner. It passed 41 of 43 tests. The loopback server missed its five-second readiness deadline and the USB fixture stopped before observing a disconnect warning. The workflow skipped compilation after pytest failed.
+
+In a local stress run, delaying the loopback reverse lookup by 5.25 s and adding 60 ms to each nominal 100 ms DoA polling wait reproduced both assertions. These delays are controlled inputs. The hosted logs cannot establish the runner's exact DNS or scheduling delays. The follow-up keeps the actual loopback HTTP exchange, isolates its hostname lookup from DNS, and runs the disconnect fixture for three seconds. It requires exactly one warning on error ten and still bounds total errors at 10–13 to test the one-second backoff. The same injected delays then passed both cases.

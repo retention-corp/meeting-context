@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import shlex
 import shutil
 import subprocess
 import sys
@@ -245,6 +246,9 @@ def test_bus_freshness_hub_push_and_mcp(monkeypatch):
             ready.set()
             return server
 
+        # HTTPServer does a reverse lookup before serve_forever. Keep the
+        # actual socket and HTTP exchange independent of runner DNS.
+        monkeypatch.setattr("socket.getfqdn", lambda host="": host or "localhost")
         monkeypatch.setattr("meeting_context.bus.ThreadingHTTPServer", listen)
         monkeypatch.setenv("no_proxy", "127.0.0.1")
         token = "test-secret-token"
@@ -518,7 +522,7 @@ def test_external_stt_cmd_adapter_streams_pcm_into_tagger_and_bus(tmp_path):
         freshness_sec=60,
         stt_cmd=None,
     )
-    stt_cmd = f"{sys.executable} {stt_script} --lang {{language}}"
+    stt_cmd = shlex.join([sys.executable, str(stt_script)]) + " --lang {language}"
     bridge = create_stt_bridge(cfg, stt_cmd=stt_cmd, language="ja", on_event=on_ev)
     assert isinstance(bridge, SubprocessSTTBridge)
     assert bridge.adapter == "command"
@@ -786,7 +790,7 @@ def test_cli_doctor_json_and_replay_with_stt_cmd(tmp_path, capsys):
             str(bus_dir),
             "--no-live-embedder",
             "--stt-cmd",
-            f"{sys.executable} {stt_script}",
+            shlex.join([sys.executable, str(stt_script)]),
         ]
     )
     assert rc_rep == 0
@@ -1651,7 +1655,7 @@ def test_stalled_live_stt_surfaces_drop_counter_and_preserves_bit_exact_pcm(tmp_
         name="stalled_stt",
         duration=0.7,
         live_stt=True,
-        stt_cmd=f"{sys.executable} {stalled_stt}",
+        stt_cmd=shlex.join([sys.executable, str(stalled_stt)]),
         live_embedder=False,
         status_json=True,
         segment_sec=10.0,  # 5 rotated parts
@@ -1709,7 +1713,7 @@ def test_live_caption_exit_preserves_pcm_and_reports_incomplete_transcript(tmp_p
                 m.setattr(SubprocessSTTBridge, "start", fail_start)
             assert run_record(
                 name=mode, duration=1.1, live_stt=True, live_embedder=False,
-                stt_cmd=None if mode == "missing" else f"{sys.executable} {child}",
+                stt_cmd=None if mode == "missing" else shlex.join([sys.executable, str(child)]),
                 status_json=True, cfg=cfg,
                 find_device_fn=lambda *a, **k: (0, {"name": "Synthetic6ch", "max_input_channels": 6, "default_samplerate": 16000}, False),
                 input_stream_factory=_make_fake_input_stream(chunks, delay_sec=0.02),
@@ -2153,9 +2157,11 @@ def test_doa_audio_sample_clock_sync_and_legacy_drift_alignment(tmp_path, capsys
         freshness_sec=60,
         stt_cmd=None,
     )
+    # Leave room for ten polls on a loaded runner and exercise the
+    # one-second backoff too. Check the exact warning threshold below.
     rc_usb = run_record(
         name="usb_backoff",
-        duration=1.25,
+        duration=3.0,
         doa_hz=10,
         live_stt=False,
         live_embedder=False,
@@ -2169,6 +2175,7 @@ def test_doa_audio_sample_clock_sync_and_legacy_drift_alignment(tmp_path, capsys
     events_usb = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
     usb_warns = [e for e in events_usb if e.get("event") == "warning" and e.get("code") == "usb_doa_disconnected"]
     assert len(usb_warns) == 1
+    assert usb_warns[0]["doa_errors"] == 10
     meta_usb = json.loads(next(cfg_usb.recordings_dir.glob("*.meta.json")).read_text(encoding="utf-8"))
     assert meta_usb["storage_status"] == "saved"
     assert 10 <= meta_usb["doa_errors"] <= 13
